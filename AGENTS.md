@@ -18,7 +18,7 @@ git-vendored: automated vendor install control for repo-embedded tools via GitHu
 install.sh           # bootstrap installer (repo root)
 tests/               # pytest suite
 ci/                  # git-cicd job scripts (setup.sh, test.sh, vendor-check.sh,
-                     #   update-vendored.sh, validate.sh)
+                     #   real-install.sh, update-vendored.sh, validate.sh)
 docs/                # guides and planning
 ```
 
@@ -45,11 +45,20 @@ pushes nothing to `main`),
 runs `.vendored/install <vendor> --version <version> --pr --deps=install`,
 `GH_TOKEN` from `CICD_WRITE_TOKEN`, else the deprecated `VENDOR_PAT`,
 when set) and `validate` (manual only;
-`ci/validate.sh` runs `validate <repo> --version <version>`). A job gets only
+`ci/validate.sh` runs `validate <repo> --version <version>`). The
+`real-install` job (pull requests, same paths as `test`; `ci/real-install.sh`)
+is the only check that reaches the network: in a scratch repository under
+the CI checkout (with the checkout's `http.*.extraheader` copied in) it
+bootstraps this commit's code with `install.sh`, installs
+`mangimangi/git-semver` 0.1.2 through git, updates it to 0.2.0 and runs
+`.vendored/check`; once without a token and once with `GH_TOKEN` from
+`CICD_WRITE_TOKEN` when the secret is present (a fork's pull request has
+none: anonymous run only). It opens no pull request and pushes nothing. A job gets only
 the secrets it declares (`secrets` in the config): `update-vendored` declares
 `CICD_WRITE_TOKEN` and `VENDOR_PAT`, `version-check` declares
-`CICD_WRITE_TOKEN` (so `check-bump` can push a missing bump); the check-only
-jobs (`test`, `vendor-check`, `version-check`) say `"manual": false` and no
+`CICD_WRITE_TOKEN` (so `check-bump` can push a missing bump), `real-install`
+declares `CICD_WRITE_TOKEN` (for its token run); the check-only
+jobs (`test`, `real-install`, `vendor-check`, `version-check`) say `"manual": false` and no
 job declares `permissions`. Start one by hand: Actions tab -> **Manual**
 workflow -> Run workflow, pick the job in the `job` dropdown and fill in its
 named input fields:
@@ -93,9 +102,9 @@ Or just the suite: `pip install pytest pyyaml && python3 -m pytest tests/ -v`.
 `install.sh`, `templates/lib/vendor-helpers.sh` and the `ci/` scripts have
 bats tests under `tests/bats/` (`install.bats`, `vendor-helpers.bats`,
 `ci-setup.bats`, `ci-test.bats`, `ci-vendor-check.bats`,
-`ci-update-vendored.bats`, `ci-validate.bats`). `ci/test.sh` runs
+`ci-update-vendored.bats`, `ci-validate.bats`, `ci-real-install.bats`). `ci/test.sh` runs
 them after pytest, and a failing bats test fails the `test` job. They stub
-`curl`, `gh`, `uv`, the Python interpreters and `bats` on a temporary `PATH`
+`curl`, `gh`, `git`, `uv`, the Python interpreters and `bats` on a temporary `PATH`
 and run in temp dirs: no network, nothing installed. `ci/setup.sh` provides
 bats (the one on `PATH`, or a pinned bats-core it downloads into the cache).
 There is no coverage figure for shell. Run them alone:
@@ -145,7 +154,7 @@ cron, manual); `git-cicd verify` checks they match.
 - Commits: `<type>: <description>` (e.g., `feat:`, `fix:`, `chore:`)
 - A change to a file git-semver watches raises `VERSION` in the same PR (`.vendored/pkg/git-semver/git-semver bump patch --no-commit`)
 - Keep every shipped Python script at >= 99% line coverage: a change that lowers it fails the `test` job, so add its tests in the same PR (`# pragma: no cover` only for lines no test can reach, reason on the line)
-- PRs run `tests/` and `.vendored/check` as git-cicd jobs (`Open / ... / git-vendored:<job>` rows, `Verdict / git-cicd:verdict` status), plus `version-check` on pull requests into `main`; `release`, `update-vendored` and `validate` are git-cicd jobs on merge, cron and manual runs
+- PRs run `tests/`, a real install (`real-install`) and `.vendored/check` as git-cicd jobs (`Open / ... / git-vendored:<job>` rows, `Verdict / git-cicd:verdict` status), plus `version-check` on pull requests into `main`; `release`, `update-vendored` and `validate` are git-cicd jobs on merge, cron and manual runs
 - Vendor configs live in `.vendored/configs/<vendor>.json`, not the legacy `config.json`
 - All vendor-installed files go under `.vendored/pkg/<vendor>/`
 - Manifests at `.vendored/manifests/<vendor>.files` drive protection rules
