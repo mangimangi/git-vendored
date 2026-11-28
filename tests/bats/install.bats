@@ -4,6 +4,7 @@
 load stubs
 
 RAW="https://raw.githubusercontent.com"
+HOST_REQUIRES=".vendored/pkg/git-vendored/git-host.requires.json"
 DEFAULT_REPO="mangimangi/git-vendored"
 REQUIRED=(install check remove feedback audit lib/vendor-helpers.sh)
 UNSORTED_MANIFEST=".vendored/install
@@ -12,6 +13,7 @@ UNSORTED_MANIFEST=".vendored/install
 .vendored/feedback
 .vendored/audit
 .vendored/lib/vendor-helpers.sh
+.vendored/pkg/git-vendored/git-host.requires.json
 .github/workflows/install-vendored.yml
 .github/workflows/check-vendor.yml"
 SORTED_MANIFEST=".github/workflows/check-vendor.yml
@@ -21,6 +23,7 @@ SORTED_MANIFEST=".github/workflows/check-vendor.yml
 .vendored/feedback
 .vendored/install
 .vendored/lib/vendor-helpers.sh
+.vendored/pkg/git-vendored/git-host.requires.json
 .vendored/remove"
 
 setup() {
@@ -145,10 +148,11 @@ run_install() {
         [ "$(cat ".vendored/$f")" = "curl:$RAW/o/r/v1.2.3/templates/$f" ]
     done
     assert_logged "curl [-fsSL] [$RAW/o/r/v1.2.3/templates/config.json] [-o] [.vendored/config.json]"
+    assert_logged "curl [-fsSL] [$RAW/o/r/v1.2.3/git-host.requires.json] [-o] [$HOST_REQUIRES]"
     for w in install-vendored.yml check-vendor.yml; do
         assert_logged "curl [-fsSL] [$RAW/o/r/v1.2.3/templates/github/workflows/$w] [-o] [.github/workflows/$w]"
     done
-    [ "$(stub_calls curl)" -eq 9 ]
+    [ "$(stub_calls curl)" -eq 10 ]
 }
 
 @test "empty GH_TOKEN takes the curl path" {
@@ -156,7 +160,7 @@ run_install() {
     run_install 1.2.3 o/r
     [ "$status" -eq 0 ]
     [ "$(stub_calls gh)" -eq 0 ]
-    [ "$(stub_calls curl)" -eq 9 ]
+    [ "$(stub_calls curl)" -eq 10 ]
 }
 
 @test "GH_TOKEN set but gh not on PATH takes the curl path" {
@@ -164,7 +168,7 @@ run_install() {
     use_no_gh
     run_install 1.2.3 o/r
     [ "$status" -eq 0 ]
-    [ "$(stub_calls curl)" -eq 9 ]
+    [ "$(stub_calls curl)" -eq 10 ]
     [ "$(stub_calls gh)" -eq 0 ]
     [ "$(cat .vendored/install)" = "curl:$RAW/o/r/v1.2.3/templates/install" ]
     # curl in install.sh never sends an auth header
@@ -181,11 +185,13 @@ run_install() {
         [ "$(cat ".vendored/$f")" = "gh:templates/$f@v1.2.3" ]
     done
     assert_logged "gh [api] [repos/o/r/contents/templates/config.json?ref=v1.2.3] [--jq] [.content]"
+    assert_logged "gh [api] [repos/o/r/contents/git-host.requires.json?ref=v1.2.3] [--jq] [.content]"
+    [ "$(cat "$HOST_REQUIRES")" = "gh:git-host.requires.json@v1.2.3" ]
     for w in install-vendored.yml check-vendor.yml; do
         assert_logged "gh [api] [repos/o/r/contents/templates/github/workflows/$w?ref=v1.2.3] [--jq] [.content]"
         [ "$(cat ".github/workflows/$w")" = "gh:templates/github/workflows/$w@v1.2.3" ]
     done
-    [ "$(stub_calls gh)" -eq 9 ]
+    [ "$(stub_calls gh)" -eq 10 ]
 }
 
 @test "gh path decodes multi-line base64 content byte for byte" {
@@ -266,7 +272,7 @@ run_install() {
     [ "$(cat .vendored/config.json)" = '{"mine": true}' ]
     [[ "$output" != *"Created .vendored/config.json"* ]]
     refute_logged_match "templates/config.json"
-    [ "$(stub_calls curl)" -eq 8 ]
+    [ "$(stub_calls curl)" -eq 9 ]
 }
 
 @test "config.json download failure exits nonzero (set -e)" {
@@ -599,6 +605,7 @@ make_gv_checkout() {
     mkdir -p "$CO"
     cp -R "$REPO_ROOT/templates" "$CO/templates"
     cp "$REPO_ROOT/install.sh" "$CO/install.sh"
+    cp "$REPO_ROOT/git-host.requires.json" "$CO/git-host.requires.json"
 }
 
 @test "checkout: every file is copied from VENDOR_CHECKOUT, no gh or curl even with GH_TOKEN" {
@@ -613,6 +620,8 @@ make_gv_checkout() {
         is_executable ".vendored/$f"
     done
     cmp "$CO/templates/config.json" .vendored/config.json
+    cmp "$CO/git-host.requires.json" "$HOST_REQUIRES"
+    [ ! -x "$HOST_REQUIRES" ]
     for w in install-vendored.yml check-vendor.yml; do
         cmp "$CO/templates/github/workflows/$w" ".github/workflows/$w"
     done
@@ -646,6 +655,32 @@ make_gv_checkout() {
     [ "$(stub_calls curl)" -eq 0 ]
 }
 
+@test "checkout: git-host.requires.json missing from the checkout fails the install" {
+    make_gv_checkout
+    rm "$CO/git-host.requires.json"
+    export VENDOR_CHECKOUT="$CO"
+    run_install 1.2.3 o/r
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"git-host.requires.json not found in the git-vendored checkout"* ]]
+    [ ! -e .vendored/manifests/git-vendored.files ]
+}
+
+@test "git-host.requires.json: installed under .vendored/pkg/git-vendored/, directory created, listed in the manifest" {
+    run_install 1.0.0
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"Downloading $HOST_REQUIRES..."* ]]
+    [ -f "$HOST_REQUIRES" ]
+    grep -qx "$HOST_REQUIRES" .vendored/manifests/git-vendored.files
+    [ ! -e .vendored/git-host.requires.json ]
+}
+
+@test "git-host.requires.json download failure is fatal" {
+    export CURL_FAIL="*/git-host.requires.json"
+    run_install 1.0.0
+    [ "$status" -ne 0 ]
+    [[ "$output" != *"Done!"* ]]
+}
+
 @test "checkout: a workflow missing from the checkout is skipped, not fatal" {
     make_gv_checkout
     rm "$CO/templates/github/workflows/check-vendor.yml"
@@ -661,5 +696,5 @@ make_gv_checkout() {
     export VENDOR_CHECKOUT=""
     run_install 1.2.3 o/r
     [ "$status" -eq 0 ]
-    [ "$(stub_calls curl)" -eq 9 ]
+    [ "$(stub_calls curl)" -eq 10 ]
 }
