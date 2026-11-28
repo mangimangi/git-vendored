@@ -559,27 +559,29 @@ class TestDoubleStarSuffixPatterns:
 # ── Tests: get_changed_files ──────────────────────────────────────────────
 
 class TestGetChangedFiles:
-    def test_three_dot_diff(self):
+    def test_own_changes_that_differ_from_base(self):
+        """Files in both the merge-base diff and the content diff count."""
         with patch("subprocess.run") as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout="a\nb/c\n")
+            mock_run.side_effect = [
+                MagicMock(returncode=0, stdout="a\nb/c\nbehind\n", stderr=""),
+                MagicMock(returncode=0, stdout="a\nb/c\nsame\n", stderr=""),
+            ]
             assert check.get_changed_files("origin/main") == ["a", "b/c"]
-            mock_run.assert_called_once_with(
+            assert [c.args[0] for c in mock_run.call_args_list] == [
+                ["git", "diff", "--name-only", "origin/main", "HEAD"],
                 ["git", "diff", "--name-only", "origin/main...HEAD"],
-                capture_output=True, text=True
-            )
+            ]
 
-    def test_falls_back_to_two_ref_diff(self):
+    def test_falls_back_to_content_diff_without_merge_base(self):
         """Without a merge base, the diff of the two refs is used."""
         with patch("subprocess.run") as mock_run:
             mock_run.side_effect = [
+                MagicMock(returncode=0, stdout="x\n", stderr=""),
                 MagicMock(returncode=128, stdout="", stderr="no merge base"),
-                MagicMock(returncode=0, stdout="x\n"),
             ]
             assert check.get_changed_files("base") == ["x"]
-            assert mock_run.call_args_list[1].args[0] == [
-                "git", "diff", "--name-only", "base", "HEAD"]
 
-    def test_both_diffs_fail_exits_1(self, capsys):
+    def test_bad_ref_exits_1(self, capsys):
         with patch("subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(
                 returncode=128, stdout="", stderr="fatal: bad revision 'nope'\n")
@@ -591,7 +593,7 @@ class TestGetChangedFiles:
 
     def test_no_changes(self):
         with patch("subprocess.run") as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout="\n")
+            mock_run.return_value = MagicMock(returncode=0, stdout="\n", stderr="")
             assert check.get_changed_files("origin/main") == []
 
 
@@ -875,3 +877,93 @@ class TestBaseNotesUnreadChanges:
         with patch("subprocess.run") as mock_run:
             mock_run.return_value = MagicMock(returncode=128, stdout="")
             assert check.get_unread_local_files([]) == []
+
+
+# ── Tests: content, not ancestry (squash-merged, rebuilt bases) ───────────
+
+class TestJudgedByContent:
+    """A protected file is judged by what the branch would change in the base."""
+
+    def _squash_rebuilt(self, repo):
+        """Reproduce a unit branch left behind by a squash-merged integration.
+
+        main -> integration (an install commit changes a protected file)
+        -> unit (based on integration). integration is squash-merged into
+        main and deleted; integration is made anew from main. The unit branch
+        still carries the pre-squash install commit.
+        """
+        _git(repo, "checkout", "-q", "main")
+        _git(repo, "branch", "-q", "-D", "feature")
+        _git(repo, "checkout", "-q", "-b", "integration")
+        (repo / ".vendored/pkg/tool/run").write_text("v2\n")
+        (repo / ".vendored/manifests/tool.version").write_text("2.0.0\n")
+        _git(repo, "commit", "-q", "-am", "chore: install tool v2")
+        _git(repo, "checkout", "-q", "-b", "unit")
+        (repo / "README.md").write_text("unit work\n")
+        _git(repo, "commit", "-q", "-am", "feat: unit work")
+        # Squash-merge integration into main, delete it, rebuild it from main
+        _git(repo, "checkout", "-q", "main")
+        _git(repo, "merge", "-q", "--squash", "integration")
+        _git(repo, "commit", "-q", "-m", "integration (squashed)")
+        _git(repo, "branch", "-q", "-D", "integration")
+        _git(repo, "checkout", "-q", "-b", "integration")
+        _git(repo, "checkout", "-q", "unit")
+
+    def test_squash_rebuilt_base_with_same_content_passes(
+            self, git_repo, monkeypatch, capsys):
+        self._squash_rebuilt(git_repo)
+        assert _run_main(monkeypatch, "--base", "integration") == 0
+        assert "No vendor file violations detected." in capsys.readouterr().out
+
+    def test_squash_rebuilt_base_from_unrelated_history_passes(
+            self, git_repo, monkeypatch, capsys):
+        """The rebuilt base shares no commit with the unit branch at all."""
+        self._squash_rebuilt(git_repo)
+        _git(git_repo, "checkout", "-q", "--orphan", "rebuilt", "integration")
+        _git(git_repo, "commit", "-q", "-m", "rebuilt from another line")
+        _git(git_repo, "checkout", "-q", "unit")
+        assert _run_main(monkeypatch, "--base", "rebuilt") == 0
+        assert "No vendor file violations detected." in capsys.readouterr().out
+
+    def test_own_change_on_squash_rebuilt_base_still_fails(
+            self, git_repo, monkeypatch, capsys):
+        self._squash_rebuilt(git_repo)
+        (git_repo / ".vendored/pkg/tool/run").write_text("hand edit\n")
+        _git(git_repo, "commit", "-q", "-am", "edit vendor file")
+        assert _run_main(monkeypatch, "--base", "integration") == 1
+        out = capsys.readouterr().out
+        assert "::error::Protected vendor files were modified!" in out
+        assert "  tool:\n    - .vendored/pkg/tool/run\n" in out
+        assert "tool.version" not in out
+
+    def test_own_change_differing_from_base_fails(
+            self, git_repo, monkeypatch, capsys):
+        (git_repo / ".vendored/pkg/tool/run").write_text("v2\n")
+        _git(git_repo, "commit", "-q", "-am", "edit vendor file")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        out = capsys.readouterr().out
+        assert "::error::Protected vendor files were modified!" in out
+        assert "  tool:\n    - .vendored/pkg/tool/run\n" in out
+
+    def test_branch_behind_base_is_not_flagged(
+            self, git_repo, monkeypatch, capsys):
+        """The base changed a protected file after the branch forked."""
+        (git_repo / "README.md").write_text("feature\n")
+        _git(git_repo, "commit", "-q", "-am", "feature work")
+        _git(git_repo, "checkout", "-q", "main")
+        (git_repo / ".vendored/pkg/tool/run").write_text("v2\n")
+        _git(git_repo, "commit", "-q", "-am", "install tool v2 on main")
+        _git(git_repo, "checkout", "-q", "feature")
+        assert _run_main(monkeypatch, "--base", "main") == 0
+        assert "No vendor file violations detected." in capsys.readouterr().out
+
+    def test_change_reverted_on_branch_is_not_flagged(
+            self, git_repo, monkeypatch, capsys):
+        """History touched the file but the branch leaves it as the base has it."""
+        (git_repo / ".vendored/pkg/tool/run").write_text("v2\n")
+        _git(git_repo, "commit", "-q", "-am", "edit vendor file")
+        (git_repo / ".vendored/pkg/tool/run").write_text("v1\n")
+        (git_repo / "README.md").write_text("changed\n")
+        _git(git_repo, "commit", "-q", "-am", "revert it")
+        assert _run_main(monkeypatch, "--base", "main") == 0
+        assert "No vendor file violations detected." in capsys.readouterr().out
