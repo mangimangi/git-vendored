@@ -11,6 +11,11 @@
 # defaults. Each input is one element of an argv array, never part of a shell
 # string, so a value is passed verbatim and never executed.
 #
+# Labels: there is no allow-labelled input and --allow-labelled is never
+# passed. The update job must never bring in a version a git-deps label
+# (defect, eol) rules out: where git-deps is installed, `latest` passes over
+# such versions and a manual run naming one (version=X.Y.Z) is refused.
+#
 # .vendored/install reads its token from GH_TOKEN/GITHUB_TOKEN (and its write
 # token from CICD_WRITE_TOKEN, else the deprecated VENDOR_PAT). The first of
 # the CICD_WRITE_TOKEN and VENDOR_PAT secrets that is non-empty becomes

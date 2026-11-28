@@ -22,7 +22,8 @@
 #   VENDOR_MANIFEST  - Path to write manifest of installed files (v2 contract).
 #
 # Behavior:
-#   - Always updates: .vendored/install, .vendored/check, .vendored/remove
+#   - Always updates: .vendored/install, .vendored/check, .vendored/remove,
+#     .vendored/pkg/git-vendored/git-host.requires.json
 #   - Installs workflow templates in .github/workflows/ on the bootstrap
 #     install only (no earlier git-vendored install), and not one whose job
 #     the repository's git-cicd config already runs; an upgrade never adds one
@@ -111,6 +112,14 @@ echo "Downloading .vendored/lib/vendor-helpers.sh..."
 fetch_file "templates/lib/vendor-helpers.sh" ".vendored/lib/vendor-helpers.sh"
 chmod +x .vendored/lib/vendor-helpers.sh
 INSTALLED_FILES+=(".vendored/lib/vendor-helpers.sh")
+
+# What git-vendored requires of its host (read by `git-host check`). Under
+# .vendored/pkg/git-vendored/ so one pattern, .vendored/pkg/*/git-host.requires.json,
+# finds every installed tool's file.
+echo "Downloading .vendored/pkg/git-vendored/git-host.requires.json..."
+mkdir -p .vendored/pkg/git-vendored
+fetch_file "git-host.requires.json" ".vendored/pkg/git-vendored/git-host.requires.json"
+INSTALLED_FILES+=(".vendored/pkg/git-vendored/git-host.requires.json")
 
 # Clean up old add/update scripts (merged into install)
 rm -f .vendored/add .vendored/update

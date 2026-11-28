@@ -26,8 +26,11 @@ to run there without a write token. Each test starts without it, so a test
 behaves the same locally and in CI; a test of the CI behaviour sets it.
 """
 
+import json
 import os
+import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
@@ -158,3 +161,125 @@ def vendor_repo(tmp_path_factory, monkeypatch):
     def _make(name="tool"):
         return VendorRepo(base / name)
     return _make
+
+
+# ── git-deps: a stub, and the real one ────────────────────────────────────
+#
+# The installer asks `git-deps resolve --source git:<url> --request <r>
+# --json` and reads its one JSON object. The stub prints the answer chosen
+# for the call (by "<--source> <--request>", else by --request value, else
+# "*"; a string is printed as
+# given, so a test can print something that is not JSON), and records its
+# argv and environment, one JSON line per call.
+
+GIT_DEPS_STUB = """#!/usr/bin/env python3
+import json, os, sys
+here = os.path.dirname(os.path.abspath(__file__))
+with open(os.path.join(here, "calls.jsonl"), "a") as f:
+    f.write(json.dumps({"argv": sys.argv[1:], "env": dict(os.environ)}) + "\\n")
+with open(os.path.join(here, "answers.json")) as f:
+    answers = json.load(f)
+def arg(name, default):
+    return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
+request = arg("--request", "latest")
+source = arg("--source", "")
+out = answers.get(f"{source} {request}", answers.get(request, answers.get("*")))
+sys.stdout.write(out if isinstance(out, str) else json.dumps(out))
+sys.exit(int(answers.get("exit", 0)))
+"""
+
+
+def git_deps_answer(status="ok", version=None, tag=None, sha=None, **fields):
+    """A `resolve --json` object (format 1) with the given fields."""
+    answer = {"format": 1, "name": None, "source": "git:x", "request": "latest",
+              "version": version, "tag": tag, "sha": sha, "labels": [],
+              "overridden": False, "override": None, "status": status,
+              "error": None, "exit_code": 0}
+    answer.update(fields)
+    return answer
+
+
+class GitDepsStub:
+    """A stub git-deps at `path`; `answers` maps a request to its answer."""
+
+    def __init__(self, path, answers, mode=0o755):
+        self.path = path
+        self.dir = path.parent
+        self.dir.mkdir(parents=True, exist_ok=True)
+        path.write_text(GIT_DEPS_STUB)
+        path.chmod(mode)
+        self.set(answers)
+
+    def set(self, answers):
+        (self.dir / "answers.json").write_text(json.dumps(answers))
+
+    def calls(self):
+        log = self.dir / "calls.jsonl"
+        if not log.exists():
+            return []
+        return [json.loads(line) for line in log.read_text().splitlines()]
+
+
+@pytest.fixture
+def git_deps_stub(tmp_path, monkeypatch):
+    """Factory: a stub git-deps installed in cwd's vendor dir or on PATH.
+
+    where="installed" writes .vendored/pkg/git-deps/git-deps under the
+    current directory (call it after chdir); where="path" puts it in a
+    directory in front of PATH.
+    """
+    def _make(answers, where="installed", mode=0o755):
+        if where == "installed":
+            path = Path(os.getcwd()) / ".vendored" / "pkg" / "git-deps" / "git-deps"
+        else:
+            bindir = tmp_path / "git-deps-bin"
+            path = bindir / "git-deps"
+            monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+        return GitDepsStub(path, answers, mode)
+    return _make
+
+
+@pytest.fixture
+def no_git_deps(monkeypatch):
+    """git-deps is on no PATH (a git-deps on the machine is hidden)."""
+    real = shutil.which
+
+    def which(name, *args, **kwargs):
+        if name == "git-deps":
+            return None
+        return real(name, *args, **kwargs)
+    monkeypatch.setattr(shutil, "which", which)
+
+
+GIT_DEPS_VERSION = "v0.2.0"
+GIT_DEPS_URL = "https://github.com/mangimangi/git-deps"
+
+
+@pytest.fixture(scope="session")
+def real_git_deps(tmp_path_factory):
+    """The real git-deps v0.2.0, cloned once; skipped when offline."""
+    dest = tmp_path_factory.mktemp("real-git-deps") / "git-deps"
+    env = dict(os.environ, GIT_TERMINAL_PROMPT="0", **GIT_ISOLATION_ENV)
+    env.pop("GIT_ALLOW_PROTOCOL", None)
+    try:
+        result = subprocess.run(
+            ["git", "clone", "-q", "--depth", "1", "--branch", GIT_DEPS_VERSION,
+             "-c", "advice.detachedHead=false", GIT_DEPS_URL, str(dest)],
+            capture_output=True, text=True, env=env, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        result = None
+    if result is None or result.returncode != 0:
+        pytest.skip(f"git-deps {GIT_DEPS_VERSION} could not be fetched "
+                    "(no network)")
+    return dest / "git-deps"
+
+
+def labels_file(**versions):
+    """A git-deps.labels.json (format 1).
+
+    {tag: [(name, reason, fixed_in, commit)]}, as git-semver writes it.
+    """
+    return json.dumps({"format": 1, "versions": {
+        tag: [{"name": n, "reason": r, "date": "2026-11-28", "commit": c,
+               "fixed_in": f} for n, r, f, c in labels]
+        for tag, labels in versions.items()}})

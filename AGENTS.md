@@ -49,9 +49,14 @@ when set) and `validate` (manual only;
 `real-install` job (pull requests, same paths as `test`; `ci/real-install.sh`)
 is the only check that reaches the network: in a scratch repository under
 the CI checkout (with the checkout's `http.*.extraheader` copied in) it
-bootstraps this commit's code with `install.sh`, installs
-`mangimangi/git-semver` 0.1.2 through git, updates it to 0.2.0 and runs
-`.vendored/check`; once without a token and once with `GH_TOKEN` from
+bootstraps this commit's code with `install.sh` and runs three cases, each in
+its own scratch: git-deps absent (installs `mangimangi/git-semver` 0.1.2
+through git, updates it to 0.2.0, runs `.vendored/check` and expects the
+"labels were not consulted" line), git-deps 0.2.0 present (`git-vendored
+--version 0.0.33`, labelled `defect`, is refused with nothing changed, and
+`latest` installs what `git-deps resolve` answers) and git-vendored overridden
+with `GIT_DEPS_OVERRIDES` to the head of its `main` (`--pr` refused, then the
+manifest records the sha); once without a token and once with `GH_TOKEN` from
 `CICD_WRITE_TOKEN` when the secret is present (a fork's pull request has
 none: anonymous run only). It opens no pull request and pushes nothing. A job gets only
 the secrets it declares (`secrets` in the config): `update-vendored` declares
@@ -73,8 +78,8 @@ validate         repo=owner/repo                  # version defaults to latest
 
 The version is raised in the pull request (`"bump_on": "pull_request"` in
 `.vendored/configs/git-semver.json`). A change to a file listed in its `files`
-(`install.sh`, `validate`, `templates/**`, `docs/**`, `AGENTS.md`,
-`README.md`) runs `.vendored/pkg/git-semver/git-semver bump patch --no-commit`
+(`install.sh`, `git-host.requires.json`, `validate`, `templates/**`,
+`docs/**`, `AGENTS.md`, `README.md`) runs `.vendored/pkg/git-semver/git-semver bump patch --no-commit`
 (`minor`/`major` if it breaks an adopter) and commits `VERSION` with the
 change; the `version-check` job (pull requests into `main`) runs
 `.vendored/pkg/git-semver/git-semver check-bump` and fails if the version was

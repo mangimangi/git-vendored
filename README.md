@@ -40,6 +40,7 @@ This creates:
 - `.vendored/config.json` — framework-level config (legacy vendor registry)
 - `.vendored/configs/` — per-vendor config files (`<vendor>.json`)
 - `.vendored/pkg/` — vendor-installed files (`<vendor>/`)
+- `.vendored/pkg/git-vendored/git-host.requires.json` — what git-vendored requires of its host (see [What the host must provide](#what-the-host-must-provide))
 - `.vendored/manifests/` — manifest storage (file lists + versions)
 - `.vendored/lib/` — shared helper modules
 - `.github/workflows/install-vendored.yml` — automated update workflow
@@ -92,7 +93,7 @@ python3 .vendored/install all  # update all vendors
 python3 .vendored/install all --pr
 ```
 
-The update first brings git-vendored itself to the target version and installs the rest with that version's code. Run for `all`, `git-vendored` or git-vendored's repo, the installed `.vendored/install` resolves the target git-vendored (`--version`, default `latest`) with `git ls-remote --tags`, and when that is not the installed version it clones it at `v<X.Y.Z>` into a temporary directory outside the repository and runs that version's installer with the same arguments (`GIT_VENDORED_HANDOVER` is set for that run, so it does not hand over again). So a defect in the installed installer (version resolution, fetching vendors, manifests, pull requests) does not stop the update: a repository whose installed version is defective runs the same job, `.vendored/install all --pr` (the `update-vendored` job, or `install-vendored.yml`). This holds for every installed version from 0.1.0 on. If the handover cannot list or fetch git-vendored, it fails with `::error::` and does not fall back to the installed code.
+The update first brings git-vendored itself to the target version and installs the rest with that version's code. Run for `all`, `git-vendored` or git-vendored's repo, the installed `.vendored/install` resolves the target git-vendored (`--version`, default `latest`) through git-deps when it is present (see [Labels](#labels-versions-ruled-out-through-git-deps)), else with `git ls-remote --tags`, and when that is not the installed version it clones it at `v<X.Y.Z>` into a temporary directory outside the repository and runs that version's installer with the same arguments (`GIT_VENDORED_HANDOVER` is set for that run, so it does not hand over again). So a defect in the installed installer (version resolution, fetching vendors, manifests, pull requests) does not stop the update: a repository whose installed version is defective runs the same job, `.vendored/install all --pr` (the `update-vendored` job, or `install-vendored.yml`). This holds for every installed version from 0.1.0 on. If the handover cannot list or fetch git-vendored, it fails with `::error::` and does not fall back to the installed code.
 
 `all` includes git-vendored even when it was bootstrapped with `install.sh` and has no registry or config: it is updated first and registered (`.vendored/manifests/git-vendored.registry`, plus `.vendored/configs/git-vendored.json` as `{}` when missing); `.vendored/install git-vendored` does the same. No workflow is added on such an update.
 
@@ -115,13 +116,45 @@ The vendor, the version and the private flag can also be given through the envir
 VENDORED_VENDOR=git-cicd VENDORED_VERSION=latest python3 .vendored/install --pr
 ```
 
+### Labels: versions ruled out through git-deps
+
+A publisher can label a version it released `defect` (it should not be used) or `eol` (past end of life), in `git-deps.labels.json` in its repository. git-vendored reads those labels through [git-deps](https://github.com/mangimangi/git-deps): it asks `git-deps resolve --source git:<vendor URL> --request <latest|X.Y.Z> --json` and decides from the answer's `status`. It parses no labels file itself.
+
+**Label protection needs git-deps installed in the repository**: as the vendor `git-deps` (`python3 .vendored/install mangimangi/git-deps`, which puts it at `.vendored/pkg/git-deps/git-deps`), or as a `git-deps` on `PATH`. The installed vendor is used first.
+
+- **`latest`** is the newest version no label rules out. Each newer version it passed over is named with its label, for example `tool: passed over 1.2.0 (newer than 1.1.0): defect: crashes on start (fixed in 1.3.0)`. When every version is ruled out, the install fails and installs nothing.
+- **A version named with `--version X.Y.Z`** (or `VENDORED_VERSION`) that a label rules out is refused before anything is fetched or written. The install prints `::error::<vendor> X.Y.Z is ruled out by a label`, then each label as git-deps gave it (`defect: <reason> (fixed in <version>)`), then the flag that would install it anyway, and exits 1 with the working tree unchanged.
+- **`--allow-labelled`** installs a version named with `--version` even though a label rules it out, and prints the same label lines as `::warning::`. It never applies to `latest`: with the flag, `latest` still installs no labelled version.
+- **`all`** goes on past a refused vendor: the other vendors are updated (and with `--pr` their pull request is opened), then one `::error::` line names each refused vendor and version, and the run exits non-zero.
+- **The handover** resolves git-vendored's own target the same way, so `latest` git-vendored is never a labelled version. A labelled version named with `--version` is refused unless `--allow-labelled` is given (the flag is passed on to the handed-over run).
+- **git-deps cannot be asked**: an `unknown` answer (the vendor or its labels could not be read) or an `error` answer (for example a version with no tag) fails the install with git-deps's message. It never falls back to resolving from tags alone, since that could pick a ruled-out version.
+- **The `update-vendored` job** never passes `--allow-labelled` and has no input for it: a run naming a labelled version is refused.
+
+**Without git-deps** (none installed or on `PATH`, or one that cannot be run, prints something other than one JSON object, or answers a `format` other than 1), versions resolve from the vendor's tags alone, exactly as before, and one line per run says so: `::warning::git-deps not found (...): labels were not consulted; resolving versions from tags alone`. A labelled version installs as it always did, and `--allow-labelled` has no effect. That never fails an install, so the bootstrap and repositories without git-deps keep working.
+
+#### Installing at an override, for a test
+
+To test a change across two tools before either is released, install one at an unreleased ref (a branch, a tag or a full 40-hex sha) with git-deps's **`GIT_DEPS_OVERRIDES`** (see "Overrides for one run" in git-deps's README). git-deps resolves the variable; git-vendored never reads its value and learns of an override only from `resolve`'s answer (`"overridden": true`). The key is the vendor's URL as git-vendored asks git-deps about it: the git URL of its `repo` (`owner/repo` means `https://github.com/owner/repo.git`, with `.git`).
+
+```bash
+GIT_DEPS_OVERRIDES='https://github.com/mangimangi/git-vendored.git=<sha>' python3 .vendored/install git-vendored
+```
+
+- The vendor is fetched at the override's commit (`git init` and `git fetch --depth 1 <url> <sha>`), whatever kind of ref it is, and its `install.sh` runs from that checkout as for a release, with `VENDOR_REF` set to the ref (the positional version argument is the bare version when the ref is a `vX.Y.Z` tag, else the ref). This installs the ref's files only for a vendor whose `install.sh` installs from `VENDOR_CHECKOUT` (git-vendored's own does).
+- `.vendored/manifests/<vendor>.version` records the ref and `.commit` the sha. The vendor counts as up to date only when both are the recorded ones, so a branch that moved is installed again.
+- One line per overridden vendor says so: `::warning::<vendor>: installing override <ref> (<sha>), not a release; labels not consulted`. Labels are not consulted for it (git-deps does not read them for an overridden source), and `--allow-labelled` does not matter. Any other vendor in the same run resolves as usual, labels included.
+- **`--pr` is refused while `GIT_DEPS_OVERRIDES` is set**, before anything is changed or pushed: an install at an unreleased ref is for a test workspace and is never proposed to a repository. This refusal comes before the missing-token one, so it is the reason given in CI or not and with a write token or without. Only whether the variable is set is checked. A pull request is also never opened for a result installed at an override.
+- The handover hands over to an overridden git-vendored commit the same way, which is how an unreleased git-vendored is tested.
+
+The token reaches git-deps only through its environment (the vendor URL's HTTP header, as for git itself), never on its command line, and is removed from anything printed.
+
 ### Which token does what
 
 The install uses two secrets, split by what a token may do. A git-cicd job is given a secret only when it declares it, so the job that runs `.vendored/install --pr` must declare `CICD_WRITE_TOKEN` (and `CICD_READ_TOKEN` when it installs a private vendor).
 
 | Token | What the install does with it | Read in this order | Fine-grained token permissions (on the repositories named) | Classic token scopes |
 |-------|-------------------------------|--------------------|-------------------------------------------------------------|----------------------|
-| `CICD_WRITE_TOKEN` | proposes changes: pushes the install branch (with its workflow files), opens the PR and requests auto-merge, so the PR's checks run | `CICD_WRITE_TOKEN`, then `VENDOR_PAT` | consuming repository: **Contents** read/write, **Pull requests** read/write, **Workflows** read/write | `repo`, `workflow` |
+| `CICD_WRITE_TOKEN` | proposes changes: pushes the install branch (with its workflow files) and opens the PR (requesting auto-merge for a vendor whose `automerge` is `true`), so the PR's checks run | `CICD_WRITE_TOKEN`, then `VENDOR_PAT` | consuming repository: **Contents** read/write, **Pull requests** read/write, **Workflows** read/write | `repo`, `workflow` |
 | `CICD_READ_TOKEN` | reads a private vendor repository (`private: true`, `--private`); cannot write | `CICD_READ_TOKEN`, then `CICD_WRITE_TOKEN`, then `VENDOR_PAT` | each private vendor repository: **Contents** read-only (and **Metadata** read-only, which GitHub adds) | `repo` |
 | `GITHUB_TOKEN` (the workflow's own) | reads public vendors; pushes the branch without workflow files; opens the PR only with `--allow-workflow-token` or outside CI | | | |
 
@@ -144,6 +177,10 @@ An install can change files under `.github/workflows/` (a vendor's workflows). T
 - **Without a write token** (only with `--allow-workflow-token`, or outside CI), workflow files are left out.
 
 Whenever workflow files are left out, the PR description lists them and says what to run and commit on the branch: for git-cicd, `.vendored/pkg/git-cicd/git-cicd generate`; for other vendors, `python3 .vendored/install <vendor> --force` with a token that may write workflows.
+
+### What the host must provide
+
+What git-vendored needs of the place a repository using it is hosted is also stated as a file, [`git-host.requires.json`](git-host.requires.json) (format 1 of [git-host](https://github.com/mangimangi/git-host)), which `install.sh` installs at `.vendored/pkg/git-vendored/git-host.requires.json` and lists in git-vendored's manifest; `git-host check`, run from an owner's private workspace, reads it from each repository and compares the host with it. It states two things, for the setup documented here (the update job running `.vendored/install --pr` on `main`): the `CICD_WRITE_TOKEN` secret is present (see above), and scheduled CI runs are enabled (the weekly update run). Merge methods, required reviews and who may bypass a branch's rules are the owner's policy, not git-vendored's needs, and are not in it. git-vendored does not install or call git-host.
 
 ## Removing a Vendor
 
@@ -174,7 +211,7 @@ Each vendor has its own config file at `.vendored/configs/<vendor>.json`:
 | `install_branch` | yes | Branch prefix for vendor update PRs |
 | `allowed` | no | Glob patterns of vendor-managed files that users *can* edit |
 | `private` | no | If `true`, the vendor is read with `CICD_READ_TOKEN` (else `CICD_WRITE_TOKEN`) |
-| `automerge` | no | If `true`, auto-merge vendor update PRs (default: `false`) |
+| `automerge` | no | If `true`, request auto-merge on vendor update PRs (default: `false`); where the host does not allow auto-merge, the request is ignored and the PR stays open |
 | `dogfood` | no | If `true`, skips `VENDOR_INSTALL_DIR` (installs into framework paths) |
 
 **Backwards compatibility:** If `.vendored/configs/` has no `.json` files, the framework falls back to reading from a monolithic `.vendored/config.json` with a `vendors` key. The first time `install` runs after upgrading, it automatically migrates the monolithic config into per-vendor files.
@@ -306,6 +343,8 @@ No wrapper script is needed. The source branch (which decides whether an `instal
     my-tool.json                 # per-vendor config
     pearls.json
   pkg/
+    git-vendored/
+      git-host.requires.json     # what git-vendored requires of its host
     my-tool/                     # vendor-installed files
       script.sh
       lib.py
@@ -391,7 +430,7 @@ git-vendored's own pull request checks, releases, vendor updates and vendor vali
 - `test` (Unit Tests): `ci/setup.sh` installs the Python floor that `requires-python` in `pyproject.toml` names (`>=3.11`, so Python 3.11; on GitHub runners it looks in the tool cache at `$RUNNER_TOOL_CACHE`), plus `pytest` and `pyyaml`, plus `coverage` (with a startup hook so subprocess runs are measured), into a virtualenv; `ci/test.sh` runs `pytest tests/ -v` under coverage with it and prints the line coverage of the six shipped Python scripts (`templates/install`, `templates/check`, `templates/remove`, `templates/audit`, `templates/feedback`, `validate`): `Stmts` executable lines, `Miss` lines no test ran, `Cover` the percentage, `Missing` their line numbers. Scripts a test starts as a subprocess are counted too. For one file: `python -m coverage report --include=templates/check` after a run. The job fails when the total or any one of those files is below 99% (`fail_under` in `pyproject.toml`, and a per-file check in `ci/test.sh`): a change that lowers coverage below 99% fails the verdict, so it adds its tests in the same pull request. A line is excluded (`# pragma: no cover`) only when no test can reach it, with the reason on the line. After pytest, `ci/test.sh` runs the bats tests in `tests/bats/` for `install.sh`, `templates/lib/vendor-helpers.sh` and the `ci/` scripts (`ci/setup.sh` provides a pinned bats-core when none is on `PATH`); a failing bats test fails the job. Run them alone with `bats tests/bats/`.
 - `real-install` (Real Install): runs on every pull request the `test` job runs on, before anything is released, and is the only check that reaches the network. `ci/real-install.sh` makes a scratch repository with `mktemp` inside the CI checkout (removed on exit), `git init`s it and copies the checkout's local `http.*.extraheader` entries into it (values never printed), so it carries the checkout's authorization header as a consumer's checkout does. There it bootstraps this commit's code (`VENDOR_CHECKOUT=<checkout> bash install.sh $(cat VERSION)`), installs `mangimangi/git-semver` at 0.1.2 through git, updates it to 0.2.0 through the update path, and checks the manifests (version, every listed file, the commit) and `.vendored/check` on the update commit. It runs once with no token, then, when the declared `CICD_WRITE_TOKEN` is set, once more with it as `GH_TOKEN`; a pull request from a fork has no secret, so only the anonymous run happens and the step says so. No token is printed; it opens no pull request and pushes nothing. The pins are variables at the top of the script.
 - `vendor-check` (Vendor Check): `ci/vendor-check.sh` runs `.vendored/check` against the change's base.
-- `version-check` (Version Check): runs on every pull request into `main`. Its step is `.vendored/pkg/git-semver/git-semver check-bump`, which fails the pull request when it changes a file listed in `files` in `.vendored/configs/git-semver.json` (`install.sh`, `validate`, `templates/**`, `docs/**`, `AGENTS.md`, `README.md`) without raising `VERSION` above `main`'s. The job declares the `CICD_WRITE_TOKEN` secret, so when the bump is missing `check-bump` can push a patch bump to the pull request branch (with that token, so the pushed commit gets its checks); set the secret in the repository's Actions secrets.
+- `version-check` (Version Check): runs on every pull request into `main`. Its step is `.vendored/pkg/git-semver/git-semver check-bump`, which fails the pull request when it changes a file listed in `files` in `.vendored/configs/git-semver.json` (`install.sh`, `git-host.requires.json`, `validate`, `templates/**`, `docs/**`, `AGENTS.md`, `README.md`) without raising `VERSION` above `main`'s. The job declares the `CICD_WRITE_TOKEN` secret, so when the bump is missing `check-bump` can push a patch bump to the pull request branch (with that token, so the pushed commit gets its checks); set the secret in the repository's Actions secrets.
 - `release` (Release): runs on every merge to `main`, and by hand. Its step is `.vendored/pkg/git-semver/release` with no subcommand; with `"bump_on": "pull_request"` in `.vendored/configs/git-semver.json` it tags the landed commit with the version it carries (`v<VERSION>`) and creates the GitHub release, or does nothing when that version is already tagged. It pushes nothing to `main`, makes no commit and moves no `latest` tag. It takes no inputs; a manual run releases the current commit of the branch it runs on.
 - `update-vendored` (Update Vendored): runs Mondays at 09:00 UTC (cron `0 9 * * 1`) on `main`, and by hand. `ci/update-vendored.sh` runs `.vendored/install <vendor> --version <version> --pr --deps=install` (plus `--private` when `private` is `true`), passing each input as one argument, never through a shell, with `GH_TOKEN` set from the `CICD_WRITE_TOKEN` secret (else the deprecated `VENDOR_PAT`) when one is set, and otherwise the workflow's own token (whose pull request gets no checks). The job declares both secrets; set `CICD_WRITE_TOKEN`. No token is printed. Inputs: `vendor` (default `all`), `version` (default `latest`), `private` (`false` or `true`; default `false`): the vendor repo is private, only needed when adding a new vendor. It does not choose a token: the job's `secrets` decide which tokens exist, and an installed vendor already records `private` in its registry. The installed `.vendored/install` first hands the update over to the target git-vendored (see [How Updates Work](#how-updates-work)), so the job works even when the installed version is defective.
 - `validate` (Validate Vendor): by hand only. `ci/validate.sh` runs this repository's `validate <repo> --version <version>` to check whether a repository implements the vendor contract (nothing is installed). Inputs: `repo` (a git URL, or `owner/repo` for github.com; required) and `version` (default `latest`). `validate` reads the vendor with git, the way an install does: its version tags from `git ls-remote --tags` and one fetch at the version's tag, so it needs no `gh`.

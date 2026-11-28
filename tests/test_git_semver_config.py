@@ -42,6 +42,7 @@ def _patterns():
         # Top-level shipped artifacts
         "install.sh",
         "validate",
+        "git-host.requires.json",
         # Install-payload (fetched by install.sh into consumer .vendored/)
         "templates/install",
         "templates/check",

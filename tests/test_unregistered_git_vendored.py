@@ -43,6 +43,8 @@ def gv(vendor_repo, monkeypatch):
     """git-vendored at v9.0.0 (this commit's code); the registry names it."""
     repo = vendor_repo("git-vendored")
     shutil.copy(ROOT / "install.sh", repo.path / "install.sh")
+    shutil.copy(ROOT / "git-host.requires.json",
+                repo.path / "git-host.requires.json")
     shutil.copytree(ROOT / "templates", repo.path / "templates",
                     ignore=shutil.ignore_patterns("__pycache__"))
     repo.commit("release")

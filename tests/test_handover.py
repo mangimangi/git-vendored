@@ -9,6 +9,7 @@ git-vendored here is a local repository (the ``vendor_repo`` fixture's
 file:// URLs): nothing reaches the network and no real token is read.
 """
 
+import base64
 import importlib.machinery
 import importlib.util
 import json
@@ -312,9 +313,12 @@ class TestPieces:
     def test_parse(self, monkeypatch):
         monkeypatch.delenv("VENDORED_VENDOR", raising=False)
         monkeypatch.delenv("VENDORED_VERSION", raising=False)
-        assert inst._hv_parse(["all", "--version"]) == ("all", "latest", False)
+        assert inst._hv_parse(["all", "--version"]) == \
+            ("all", "latest", False, False)
         assert inst._hv_parse(["--version", "1.2.3", "all", "x"]) == \
-            ("all", "1.2.3", False)
+            ("all", "1.2.3", False, False)
+        assert inst._hv_parse(["all", "--allow-labelled", "--version", "1.0.0"]) \
+            == ("all", "1.0.0", False, True)
         assert inst._hv_parse(["--list=x"]) is None
 
     def test_url(self):
@@ -419,6 +423,8 @@ def git_vendored_release(vendor_repo, version):
     """A file:// git-vendored at `version`: this commit's code."""
     repo = vendor_repo("git-vendored")
     shutil.copy(ROOT / "install.sh", repo.path / "install.sh")
+    shutil.copy(ROOT / "git-host.requires.json",
+                repo.path / "git-host.requires.json")
     shutil.copytree(ROOT / "templates", repo.path / "templates",
                     ignore=shutil.ignore_patterns("__pycache__"))
     repo.commit("release")
@@ -482,6 +488,13 @@ class TestBrokenInstalledInstaller:
             "9.0.0"
         assert (path / ".vendored" / "install").read_text() == \
             INSTALL.read_text()
+        # The upgrade installs what git-vendored requires of its host, under
+        # .vendored/pkg/git-vendored/, and lists it in the manifest.
+        requires = ".vendored/pkg/git-vendored/git-host.requires.json"
+        assert (path / requires).read_text() == \
+            (ROOT / "git-host.requires.json").read_text()
+        assert requires in \
+            (manifests / "git-vendored.files").read_text().splitlines()
         tool_version = (manifests / "tool.version").read_text().strip()
         if target == "all":
             assert tool_version == "1.1.0"
@@ -490,3 +503,242 @@ class TestBrokenInstalledInstaller:
         else:
             assert tool_version == "1.0.0"
         assert not (path / ".github/workflows/install-vendored.yml").exists()
+
+
+# ── the target resolved through git-deps ──────────────────────────────────
+
+from conftest import git_deps_answer  # noqa: E402
+
+
+@pytest.fixture
+def fresh_run(monkeypatch):
+    monkeypatch.setattr(inst, "_LABELS_NOT_CONSULTED_SAID", False)
+
+
+def gd_ok(version, sha, **fields):
+    return git_deps_answer("ok", version, f"v{version}", sha, **fields)
+
+
+class TestGitDeps:
+    def test_present_ok_hands_over_to_its_answer(self, gv, adopter,
+                                                 git_deps_stub, fresh_run,
+                                                 capsys):
+        # The newest tag is v0.3.0; git-deps passes it over for v0.2.0.
+        gv.commit("three")
+        gv.tag("v0.3.0")
+        stub = git_deps_stub({"latest": gd_ok("0.2.0", gv.rev("v0.2.0^{}"))})
+        assert run_handover(["all"]) == 0
+        assert log(adopter)["handover"] == "0.2.0"
+        (call,) = stub.calls()
+        assert call["argv"] == ["resolve", "--source", f"git:{gv.url}",
+                                "--request", "latest", "--json"]
+        assert "labels were not consulted" not in capsys.readouterr().out
+
+    def test_present_ok_at_installed_version(self, gv, adopter, git_deps_stub,
+                                             fresh_run):
+        git_deps_stub({"latest": gd_ok("0.0.1", gv.rev("v0.0.1"))})
+        assert inst.handover(["all"]) is None
+        assert log(adopter) is None
+
+    @pytest.mark.parametrize("status,expected", [
+        ("unknown", "git-deps: unknown"),
+        ("error", "git-deps: error"),
+        ("ok", "git-deps: ok"),  # ok without a version or tag
+    ])
+    def test_present_not_ok_fails_without_cloning(
+            self, gv, adopter, git_deps_stub, fresh_run, monkeypatch, capsys,
+            status, expected):
+        monkeypatch.setenv("GH_TOKEN", SENTINEL)
+        made = spy_mkdtemp(monkeypatch)
+        git_deps_stub({"*": git_deps_answer(status, error=f"no {SENTINEL}")})
+        assert run_handover(["all"]) == 1
+        out = capsys.readouterr().out
+        assert expected in out
+        assert "::error::git-vendored handover: cannot resolve version latest" in out
+        assert "no ***" in out and SENTINEL not in out
+        assert "The installed installer is not used in its place." in out
+        assert made == [] and log(adopter) is None
+
+    def test_present_finding_fails(self, gv, adopter, git_deps_stub,
+                                   fresh_run, capsys):
+        git_deps_stub({"*": git_deps_answer("finding", labels=[
+            {"name": "defect", "reason": "bad", "fixed_in": "0.3.0"}, "odd",
+            {"name": "eol"}])})
+        assert run_handover(["all"]) == 1
+        out = capsys.readouterr().out
+        assert "cannot find a version no label rules out of" in out
+        assert "  defect: bad (fixed in 0.3.0)" in out
+        assert "  odd" in out and "  eol: (no reason given)" in out
+        assert run_handover(["all", "--version", "0.2.0"]) == 1
+        assert "install version 0.2.0 (ruled out by a label)" in \
+            capsys.readouterr().out
+
+    def test_absent_is_todays_target_with_the_line(self, gv, adopter,
+                                                   no_git_deps, fresh_run,
+                                                   capsys):
+        assert run_handover(["all"]) == 0
+        assert log(adopter)["handover"] == "0.2.0"
+        out = capsys.readouterr().out
+        assert out.count("labels were not consulted") == 1
+        assert "::warning::git-deps not found" in out
+
+    @pytest.mark.parametrize("answer,why", [
+        (dict(git_deps_answer(), format=2), "answered format 2"),
+        ("nope", "did not print one JSON object"),
+    ])
+    def test_unusable_falls_back(self, gv, adopter, git_deps_stub, fresh_run,
+                                 capsys, answer, why):
+        git_deps_stub({"*": answer})
+        assert run_handover(["all"]) == 0
+        assert log(adopter)["handover"] == "0.2.0"
+        out = capsys.readouterr().out
+        assert why in out and "labels were not consulted" in out
+
+    def test_not_runnable_falls_back(self, gv, adopter, git_deps_stub,
+                                     fresh_run, capsys):
+        git_deps_stub({"*": gd_ok("0.0.1", "0" * 40)}, mode=0o644)
+        assert run_handover(["all"]) == 0
+        assert log(adopter)["handover"] == "0.2.0"
+        assert "cannot be run" in capsys.readouterr().out
+
+    def test_line_printed_once_a_run(self, gv, adopter, no_git_deps,
+                                     fresh_run, capsys):
+        (adopter / ".vendored/manifests/git-vendored.version").write_text(
+            "0.2.0\n")
+        assert inst.handover(["all"]) is None
+        inst.say_labels_not_consulted("not found")
+        assert capsys.readouterr().out.count("labels were not consulted") == 1
+
+    def test_token_only_in_env(self, gv, adopter, git_deps_stub, fresh_run,
+                               monkeypatch):
+        monkeypatch.setenv("GH_TOKEN", SENTINEL)
+        stub = git_deps_stub({"latest": gd_ok("0.2.0", gv.rev("v0.2.0^{}"))})
+        assert run_handover(["all"]) == 0
+        (call,) = stub.calls()
+        assert not any(SENTINEL in a for a in call["argv"])
+        basic = base64.b64encode(f"x-access-token:{SENTINEL}".encode()).decode()
+        n = int(call["env"]["GIT_CONFIG_COUNT"])
+        assert f"Authorization: Basic {basic}" in [
+            call["env"][f"GIT_CONFIG_VALUE_{i}"] for i in range(n)]
+
+
+class TestGitDepsLabelled:
+    def _labelled(self, gv, git_deps_stub):
+        sha = gv.rev("v0.2.0^{}")
+        return git_deps_stub({"0.2.0": git_deps_answer(
+            "finding", "0.2.0", "v0.2.0", sha, exit_code=1, labels=[
+                {"name": "defect", "reason": "no install works",
+                 "fixed_in": "0.3.0"}])})
+
+    def test_refused_by_name_without_cloning(self, gv, adopter, git_deps_stub,
+                                             fresh_run, monkeypatch, capsys):
+        self._labelled(gv, git_deps_stub)
+        made = spy_mkdtemp(monkeypatch)
+        assert run_handover(["all", "--version", "0.2.0"]) == 1
+        out = capsys.readouterr().out
+        assert "install version 0.2.0 (ruled out by a label)" in out
+        assert "  defect: no install works (fixed in 0.3.0)" in out
+        assert "--version 0.2.0 --allow-labelled. Nothing was changed." in out
+        assert made == [] and log(adopter) is None
+
+    def test_allow_labelled_hands_over_and_forwards_the_flag(
+            self, gv, adopter, git_deps_stub, fresh_run, capsys):
+        self._labelled(gv, git_deps_stub)
+        argv = ["all", "--version", "0.2.0", "--allow-labelled"]
+        assert run_handover(argv) == 0
+        rec = log(adopter)
+        assert rec["handover"] == "0.2.0" and rec["argv"] == argv
+        out = capsys.readouterr().out
+        assert ("::warning::git-vendored 0.2.0 is ruled out by a label; "
+                "handing over to it because --allow-labelled was given:") in out
+        assert "::warning::  defect: no install works (fixed in 0.3.0)" in out
+
+    def test_allow_labelled_without_version_in_answer_refused(
+            self, gv, adopter, git_deps_stub, fresh_run, capsys):
+        git_deps_stub({"*": git_deps_answer("finding", labels=[])})
+        assert run_handover(["all", "--version", "0.2.0",
+                             "--allow-labelled"]) == 1
+        assert "ruled out by a label" in capsys.readouterr().out
+
+    def test_latest_all_ruled_out_fails_with_the_flag(self, gv, adopter,
+                                                      git_deps_stub, fresh_run,
+                                                      capsys):
+        git_deps_stub({"latest": git_deps_answer("finding", labels=[
+            {"name": "eol", "reason": "old"}])})
+        for argv in (["all"], ["all", "--allow-labelled"]):
+            assert run_handover(argv) == 1
+            out = capsys.readouterr().out
+            assert "cannot find a version no label rules out of" in out
+            assert log(adopter) is None
+
+
+class TestGitDepsOverride:
+    def _next(self, gv):
+        gv.git("checkout", "-q", "-b", "next")
+        gv.write("templates/install", RECORDER + "# next\n")
+        sha = gv.commit("next")
+        gv.git("checkout", "-q", "main")
+        return sha
+
+    @pytest.mark.parametrize("ref_kind", ["branch", "sha"])
+    def test_hands_over_to_the_override_commit(self, gv, adopter,
+                                               git_deps_stub, fresh_run,
+                                               monkeypatch, capsys, ref_kind):
+        sha = self._next(gv)
+        ref = "next" if ref_kind == "branch" else sha
+        git_deps_stub({"*": git_deps_answer("ok", None, None, sha,
+                                            overridden=True, override=ref)})
+        made = spy_mkdtemp(monkeypatch)
+        assert run_handover(["all"]) == 0
+        rec = log(adopter)
+        assert rec["handover"] == ref
+        out = capsys.readouterr().out
+        assert (f"::warning::git-vendored: handing over to override {ref} "
+                f"({sha}), not a release; labels not consulted") in out
+        assert f"handing the update over to git-vendored {ref} ({sha})" in out
+        assert made and not os.path.exists(made[0])
+
+    def test_already_at_the_override(self, gv, adopter, git_deps_stub,
+                                     fresh_run):
+        sha = self._next(gv)
+        (adopter / ".vendored/manifests/git-vendored.version").write_text(
+            "next\n")
+        (adopter / ".vendored/manifests/git-vendored.commit").write_text(
+            sha + "\n")
+        git_deps_stub({"*": git_deps_answer("ok", None, None, sha,
+                                            overridden=True, override="next")})
+        assert inst.handover(["all"]) is None
+        # The branch moved: the recorded commit is not the answer's.
+        (adopter / ".vendored/manifests/git-vendored.commit").write_text(
+            "0" * 40 + "\n")
+        assert run_handover(["all"]) == 0
+        assert log(adopter)["handover"] == "next"
+
+    def test_override_commit_that_cannot_be_fetched(self, gv, adopter,
+                                                    git_deps_stub, fresh_run,
+                                                    capsys):
+        git_deps_stub({"*": git_deps_answer("ok", None, None, "2" * 40,
+                                            overridden=True, override="gone")})
+        assert run_handover(["all"]) == 1
+        assert f"cannot fetch gone ({'2' * 40}) of" in capsys.readouterr().out
+        assert log(adopter) is None
+
+    def test_override_answer_without_sha_fails(self, gv, adopter,
+                                               git_deps_stub, fresh_run,
+                                               capsys):
+        git_deps_stub({"*": git_deps_answer("ok", None, None, None,
+                                            overridden=True, override="next")})
+        assert run_handover(["all"]) == 1
+        assert "git-deps: ok" in capsys.readouterr().out
+
+    def test_pr_refused_while_overrides_set(self, gv, adopter, git_deps_stub,
+                                            fresh_run, monkeypatch, capsys):
+        stub = git_deps_stub({"*": git_deps_answer("ok", "0.2.0", "v0.2.0",
+                                                   "0" * 40)})
+        monkeypatch.setenv("GIT_DEPS_OVERRIDES", "git-vendored=next")
+        assert run_handover(["all", "--pr"]) == 1
+        out = capsys.readouterr().out
+        assert "--pr is refused while GIT_DEPS_OVERRIDES is set" in out
+        assert stub.calls() == [] and log(adopter) is None
+        # Without --pr the handover goes on.
+        assert run_handover(["all"]) == 0
