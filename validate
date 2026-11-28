@@ -115,9 +115,12 @@ def check_repo_exists(repo, token, result):
 
     Returns the repo's tags (tag -> commit), or None.
     """
-    tags = INSTALL.ls_remote_tags(repo, token)
+    tags, detail = INSTALL.ls_remote(repo, token)
     if tags is None:
-        result.failed("Repo exists", f"cannot access {repo}")
+        why = f"cannot access {repo}"
+        if detail:
+            why += ": " + " ".join(detail.split())
+        result.failed("Repo exists", why)
         return None
     result.passed("Repo exists")
     return tags

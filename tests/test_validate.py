@@ -109,7 +109,12 @@ class TestCheckRepoExists:
         url = (tmp_path / "missing").as_uri()
         r = val.ValidationResult()
         assert val.check_repo_exists(url, "tok", r) is None
-        assert r.checks == [("FAIL", f"  [FAIL] Repo exists -- cannot access {url}")]
+        assert len(r.checks) == 1
+        status, msg = r.checks[0]
+        assert status == "FAIL"
+        assert msg.startswith(f"  [FAIL] Repo exists -- cannot access {url}: ")
+        assert "does not appear to be a git repository" in msg
+        assert "\n" not in msg and "tok" not in msg.split(url)[-1]
 
 
 # ── Tests: check_install_sh_exists (Check 2) ────────────────────────────
@@ -551,7 +556,8 @@ class TestTokenSelection:
         assert git_calls
         for cmd, kw in git_calls:
             assert not any("gh-tok" in part for part in cmd)
-            value = kw["env"]["GIT_CONFIG_VALUE_0"]
+            env = kw["env"]
+            value = env[f"GIT_CONFIG_VALUE_{int(env['GIT_CONFIG_COUNT']) - 1}"]
             assert base64.b64decode(value.split()[-1]).decode() == \
                 "x-access-token:gh-tok"
         assert "gh-tok" not in capsys.readouterr().out
@@ -572,5 +578,8 @@ class TestTokenSelection:
         repo = _vendor(vendor_repo)
         calls = self._envs(monkeypatch)
         assert val.validate(repo.url) == 0
-        assert all("GIT_CONFIG_COUNT" not in k["env"]
-                   for c, k in calls if "env" in k and k["env"])
+        envs = [k["env"] for c, k in calls if "env" in k and k["env"]]
+        assert envs
+        assert not any("Authorization" in value
+                       for env in envs for key, value in env.items()
+                       if key.startswith("GIT_CONFIG_VALUE_"))
