@@ -108,6 +108,13 @@ locally the same way:
 
 Or just the suite: `pip install pytest pyyaml && python3 -m pytest tests/ -v`.
 
+Every test starts with git-deps absent (an empty current directory, no
+git-deps on `PATH`; `_no_ambient_git_deps` in `tests/conftest.py`), so a
+git-deps installed in the checkout or on the machine changes no result. A
+test that needs one asks for a stub (`git_deps_stub`) or the real one
+(`real_git_deps`); `tests/test_git_deps_control.py` runs the resolution tests
+under a planted git-deps that fails when called, to keep it that way.
+
 ### Shell tests (bats)
 
 `install.sh`, `templates/lib/vendor-helpers.sh` and the `ci/` scripts have
