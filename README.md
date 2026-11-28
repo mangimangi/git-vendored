@@ -94,6 +94,8 @@ python3 .vendored/install all --pr
 
 The update first brings git-vendored itself to the target version and installs the rest with that version's code. Run for `all`, `git-vendored` or git-vendored's repo, the installed `.vendored/install` resolves the target git-vendored (`--version`, default `latest`) with `git ls-remote --tags`, and when that is not the installed version it clones it at `v<X.Y.Z>` into a temporary directory outside the repository and runs that version's installer with the same arguments (`GIT_VENDORED_HANDOVER` is set for that run, so it does not hand over again). So a defect in the installed installer (version resolution, fetching vendors, manifests, pull requests) does not stop the update: a repository whose installed version is defective runs the same job, `.vendored/install all --pr` (the `update-vendored` job, or `install-vendored.yml`). This holds for every installed version from 0.1.0 on. If the handover cannot list or fetch git-vendored, it fails with `::error::` and does not fall back to the installed code.
 
+`all` includes git-vendored even when it was bootstrapped with `install.sh` and has no registry or config: it is updated first and registered (`.vendored/manifests/git-vendored.registry`, plus `.vendored/configs/git-vendored.json` as `{}` when missing); `.vendored/install git-vendored` does the same. No workflow is added on such an update.
+
 A repository on a version before 0.1.0 has no handover. Its one repair is the bootstrap installer, run from the repository's root:
 
 ```bash

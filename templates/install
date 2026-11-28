@@ -15,6 +15,12 @@ Usage:
     registered updates it. Surrounding whitespace is trimmed from the
     arguments.
 
+    `all` and `git-vendored` also cover a git-vendored that is installed
+    (.vendored/install or .vendored/manifests/git-vendored.version) but not
+    registered, as after a bootstrap with install.sh: it is updated first
+    and registered (.vendored/manifests/git-vendored.registry, and
+    .vendored/configs/git-vendored.json as `{}` when missing).
+
 Output (key=value lines for workflow consumption):
     vendor=<name>
     old_version=<version>
@@ -1992,6 +1998,65 @@ def _is_repo_spec(arg):
     return "/" in arg or _is_url(arg)
 
 
+# git-vendored's own registry, as this repository's install carries it
+# (.vendored/manifests/git-vendored.registry). Used to register a
+# git-vendored that is installed but has no registry or config: install.sh
+# does not self-register, so a bootstrapped repository has none.
+GIT_VENDORED = "git-vendored"
+GIT_VENDORED_REGISTRY = {
+    "repo": "mangimangi/git-vendored",
+    "install_branch": "chore/install-git-vendored",
+    "protected": [".vendored/**", ".github/workflows/install-vendored.yml",
+                  ".github/workflows/check-vendor.yml"],
+    "allowed": [".vendored/config.json"],
+}
+
+
+def _repo_key(repo):
+    """A repo spec compared loosely: its git URL, `.git` and `/` stripped."""
+    url = vendor_git_url(str(repo or "").strip()).rstrip("/")
+    if url.endswith(".git"):
+        url = url[:-4]
+    return url.lower()
+
+
+def unregistered_git_vendored(vendors):
+    """git-vendored's registry when it is installed but not registered.
+
+    Installed: .vendored/install is a file or
+    .vendored/manifests/git-vendored.version exists. Registered: a vendor
+    has the key `git-vendored` (whatever its repo: it is not overwritten) or
+    a repo naming git-vendored. Returns None when there is nothing to
+    register.
+    """
+    installed = (os.path.isfile(".vendored/install") or os.path.isfile(
+        os.path.join(MANIFESTS_DIR, f"{GIT_VENDORED}.version")))
+    if not installed or GIT_VENDORED in vendors:
+        return None
+    ours = _repo_key(GIT_VENDORED_REGISTRY["repo"])
+    for vcfg in vendors.values():
+        if _repo_key(vcfg.get("repo")) == ours:
+            return None
+    return dict(GIT_VENDORED_REGISTRY)
+
+
+def register_git_vendored(registry):
+    """Register git-vendored: its .registry and a `{}` config when missing.
+
+    Written before the update, so it is registered also when it is already
+    at the target version (and skipped); an update then makes the registry
+    that of the installed version (refresh_registry).
+    """
+    print(f"{GIT_VENDORED} is installed but not registered; registering it "
+          f"({registry['repo']})")
+    write_registry(GIT_VENDORED, registry)
+    config_path = os.path.join(CONFIGS_DIR, f"{GIT_VENDORED}.json")
+    if not os.path.isfile(config_path):
+        os.makedirs(CONFIGS_DIR, exist_ok=True)
+        with open(config_path, "w") as f:
+            f.write("{}\n")
+
+
 def list_vendors():
     """List installed vendors in dependency order, one per line.
 
@@ -2135,12 +2200,24 @@ def main():
         registered_name = registered_vendor_for_repo(args.target, vendors,
                                                      args.name)
 
+    # An installed git-vendored with no registry or config is treated as
+    # registered: `all` and `git-vendored` by name update and register it.
+    gv_registry = None
+    if args.target in ("all", GIT_VENDORED):
+        gv_registry = unregistered_git_vendored(vendors)
+    if gv_registry:
+        register_git_vendored(gv_registry)
+
     if args.target == "all":
         # Update all registered vendors
-        if not vendors:
+        if not vendors and not gv_registry:
             print("No vendors configured in .vendored/config.json")
             sys.exit(0)
         sorted_names = topological_sort(vendors)
+        if gv_registry:
+            # git-vendored first, before the rest in dependency order
+            vendors = {GIT_VENDORED: gv_registry, **vendors}
+            sorted_names = [GIT_VENDORED] + sorted_names
         results = []
         for name in sorted_names:
             vcfg = vendors[name]
@@ -2165,6 +2242,14 @@ def main():
         result = install_new_vendor(args.target, args.version, token, args.name,
                                     deps_mode=args.deps,
                                     private=args.private)
+        output_result(result)
+        results = [result]
+    elif gv_registry:
+        # git-vendored by name, installed but just registered — update path
+        result = install_existing_vendor(
+            GIT_VENDORED, gv_registry, args.version, args.force,
+            deps_mode=args.deps
+        )
         output_result(result)
         results = [result]
     elif args.target in vendors:
