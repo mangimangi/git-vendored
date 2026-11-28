@@ -50,9 +50,16 @@ Environment:
     VENDORED_VERSION - version, used when --version is not given
     VENDORED_PRIVATE - true/1/yes sets --private; false/0/no/empty does not
 
+Versions: resolved through git-deps (`git-deps resolve --json`) when it is
+installed as the vendor git-deps (.vendored/pkg/git-deps/git-deps) or on
+PATH, so `latest` is the newest version no publisher's label rules out;
+without it, from the vendor's tags alone, with one warning a run that labels
+were not consulted.
+
 Handover: run as the installed .vendored/install for the normal update
 (`all`, `git-vendored`, or git-vendored's repo), it first resolves the
-target git-vendored (--version, default latest) through git and, when that
+target git-vendored (--version, default latest) through git (and git-deps,
+when present) and, when that
 is not the installed version, runs that version's installer with the same
 arguments instead of its own code, so a defect in an installed version
 does not stop the update.
@@ -526,13 +533,185 @@ def pick_version(tags, requested_version, prefix=""):
     return Resolved(best, tag, commit), None
 
 
+# ── Resolution through git-deps ───────────────────────────────────────────
+#
+# git-deps is the one resolver every installer asks: its `resolve --json`
+# object (format 1) says which version, tag and commit to use, and whether a
+# publisher's label (`defect`, `eol`) rules a version out. git-vendored reads
+# that object and nothing else of git-deps: it parses no labels file and no
+# GIT_DEPS_OVERRIDES value. When git-deps is absent (or cannot be used),
+# versions resolve from tags alone, as before, and one warning says so.
+
+GIT_DEPS_INSTALLED = ".vendored/pkg/git-deps/git-deps"
+GIT_DEPS_FORMAT = 1
+# Set once the "labels were not consulted" warning is printed (once a run).
+_LABELS_NOT_CONSULTED_SAID = False
+
+
+def find_git_deps():
+    """The git-deps to ask: the installed vendor, else one on PATH, else None.
+
+    The installed vendor is `.vendored/pkg/git-deps/git-deps` (git-deps's
+    install.sh writes `$VENDOR_INSTALL_DIR/git-deps`).
+    """
+    if os.path.isfile(GIT_DEPS_INSTALLED):
+        return GIT_DEPS_INSTALLED
+    return shutil.which("git-deps")
+
+
+def ask_git_deps(repo, request, token):
+    """Ask git-deps how `request` resolves for `repo`: (answer, None).
+
+    (None, why) when git-deps is absent or cannot be used: not found, it
+    cannot be run, its output is not exactly one JSON object, or the
+    object's `format` is not 1. The token reaches git-deps only through the
+    environment (_git_env, the vendor URL's scoped header), never in argv.
+    """
+    exe = find_git_deps()
+    if exe is None:
+        return None, (f"not found (no {GIT_DEPS_INSTALLED}, "
+                      "no git-deps on PATH)")
+    url = vendor_git_url(repo)
+    try:
+        result = subprocess.run(
+            [exe, "resolve", "--source", f"git:{url}", "--request",
+             request or "latest", "--json"],
+            capture_output=True, text=True, env=_git_env(token, url),
+        )
+    except OSError as e:
+        return None, f"could not be used ({exe} cannot be run: {e.strerror or e})"
+    try:
+        answer = json.loads(result.stdout)
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict):
+        return None, (f"could not be used ({exe} did not print one JSON "
+                      f"object, exit {result.returncode})")
+    if answer.get("format") != GIT_DEPS_FORMAT:
+        return None, (f"could not be used ({exe} answered format "
+                      f"{answer.get('format')!r}, this installer reads "
+                      f"format {GIT_DEPS_FORMAT})")
+    return answer, None
+
+
+def say_labels_not_consulted(why):
+    """Print, once a run, that versions resolve from tags alone."""
+    global _LABELS_NOT_CONSULTED_SAID
+    if _LABELS_NOT_CONSULTED_SAID:
+        return
+    _LABELS_NOT_CONSULTED_SAID = True
+    print(f"::warning::git-deps {why}: labels were not consulted; "
+          "resolving versions from tags alone")
+
+
+def label_text(label):
+    """One label as git-deps gave it: `name: reason (fixed in X)`."""
+    if not isinstance(label, dict):
+        return str(label)
+    text = f"{label.get('name') or 'label'}: {label.get('reason') or '(no reason given)'}"
+    if label.get("fixed_in"):
+        text += f" (fixed in {label['fixed_in']})"
+    return text
+
+
+def answer_labels(answer):
+    """The labels of a git-deps answer, as a list."""
+    labels = answer.get("labels") if isinstance(answer, dict) else None
+    return labels if isinstance(labels, list) else []
+
+
+def _say_passed_over(vendor_name, repo, resolved, token):
+    """Name each version newer than `latest`'s answer, and why it was passed.
+
+    The newer versions are the vendor's `vX.Y.Z` tags; why comes from one
+    more `git-deps resolve --request <version>` each, whose labels say it.
+    """
+    tags, _ = ls_remote(repo, token)
+    best = _parse_version(resolved.version)
+    if not tags or best is None:
+        return
+    newer = [v for v, (tag, _) in version_tags(tags).items()
+             if tag == f"v{v}" and _parse_version(v) > best]
+    for version in sorted(newer, key=_parse_version, reverse=True):
+        answer, _ = ask_git_deps(repo, version, token)
+        labels = answer_labels(answer)
+        why = ("; ".join(label_text(label) for label in labels) if labels
+               else "ruled out by git-deps")
+        print(f"{vendor_name}: passed over {version} (newer than "
+              f"{resolved.version}): {_scrub(why, token)}")
+
+
+def _resolved_from(answer):
+    """Resolved from an `ok` answer, or None when it lacks a field."""
+    fields = [answer.get(k) for k in ("version", "tag", "sha")]
+    if not all(isinstance(f, str) and f for f in fields):
+        return None
+    return Resolved(*fields)
+
+
+def _refuse_finding(vendor_name, repo, requested_version, answer, token):
+    """A label rules the answer out: name it and exit (installs nothing)."""
+    labels = answer_labels(answer)
+    if requested_version in ("", "latest"):
+        print(f"::error::Every version of {vendor_name} is ruled out by a "
+              f"label (git-deps, {repo})")
+    else:
+        print(f"::error::Version {requested_version} of {vendor_name} is "
+              f"ruled out by a label (git-deps, {repo})")
+    for label in labels:
+        print(f"  {_scrub(label_text(label), token)}")
+    print("Nothing was changed.")
+    sys.exit(1)
+
+
+def resolve_with_git_deps(vendor_name, repo, requested_version, token, answer):
+    """Resolved from git-deps's answer; exits on anything but `ok`.
+
+    `unknown` (the source or its labels could not be read) never falls back
+    to resolving from tags alone: an answer that skipped the labels could
+    pick a ruled-out version.
+    """
+    status = answer.get("status")
+    error = _scrub(str(answer.get("error") or ""), token)
+    if status == "ok":
+        resolved = _resolved_from(answer)
+        if resolved is not None:
+            if requested_version in ("", "latest"):
+                _say_passed_over(vendor_name, repo, resolved, token)
+            return resolved
+        error = error or "its answer has no version, tag or sha"
+    elif status == "finding":
+        _refuse_finding(vendor_name, repo, requested_version, answer, token)
+    elif status == "unknown":
+        print(f"::error::git-deps could not read {repo}, so {vendor_name} is "
+              "not installed (labels must be read to resolve a version)")
+        if error:
+            print(error)
+        sys.exit(1)
+    print(f"::error::git-deps could not resolve version "
+          f"{requested_version or 'latest'} of {vendor_name} ({repo}): "
+          f"{error or f'status {status!r}'}")
+    sys.exit(1)
+
+
 def resolve_version(vendor_name, repo, requested_version, token, prefix=""):
     """Resolve the version, tag and commit to install for a vendor.
 
-    The single place a requested version becomes a tag and a commit: the
-    versions are the vendor's version tags as `git ls-remote --tags` lists
-    them, and `latest` is the highest of them.
+    The single place a requested version becomes a tag and a commit. When
+    git-deps is present it answers (resolve_with_git_deps): `latest` is the
+    newest version no label rules out. Otherwise, and for a component's
+    prefixed tags, the versions are the vendor's version tags as
+    `git ls-remote --tags` lists them, and `latest` is the highest of them.
     """
+    if prefix:
+        print(f"::warning::{vendor_name}: labels are not consulted for "
+              f"prefixed tags ({prefix}vX.Y.Z); resolving from tags alone")
+    else:
+        answer, why = ask_git_deps(repo, requested_version, token)
+        if answer is not None:
+            return resolve_with_git_deps(vendor_name, repo, requested_version,
+                                         token, answer)
+        say_labels_not_consulted(why)
     tags = list_tags(repo, token)
     resolved, reason = pick_version(tags, requested_version, prefix)
     if resolved is None:
@@ -2283,8 +2462,10 @@ def main():
 # version and installs everything with *that* version's code, so a defect
 # in this installer proper (version resolution, fetching vendors, manifests,
 # pull requests) cannot stop the update. Deliberately self-contained (stdlib
-# only): it calls nothing above this line, and has its own tag listing,
-# version pick, shallow clone and auth environment.
+# only): it calls nothing above this line, and has its own git-deps call,
+# tag listing, version pick, shallow clone and auth environment. The one
+# name above it that it uses is the flag _LABELS_NOT_CONSULTED_SAID, so the
+# "labels were not consulted" warning is printed once a run.
 
 HANDOVER_ENV = "GIT_VENDORED_HANDOVER"
 _HV_NAME = "git-vendored"
@@ -2444,6 +2625,86 @@ def _hv_pick(stdout, requested):
     return best[1] if best else None
 
 
+_HV_GIT_DEPS = ".vendored/pkg/git-deps/git-deps"
+
+
+def _hv_ask(url, requested, token):
+    """git-deps's `resolve --json` answer for git-vendored: (answer, None).
+
+    As ask_git_deps, self-contained: the installed vendor git-deps, else
+    one on PATH; (None, why) when absent, unrunnable, not one JSON object
+    or not format 1. The token goes only in the environment.
+    """
+    exe = _HV_GIT_DEPS if os.path.isfile(_HV_GIT_DEPS) else shutil.which(
+        "git-deps")
+    if exe is None:
+        return None, f"not found (no {_HV_GIT_DEPS}, no git-deps on PATH)"
+    try:
+        result = subprocess.run(
+            [exe, "resolve", "--source", f"git:{url}", "--request", requested,
+             "--json"], capture_output=True, text=True,
+            env=_hv_git_env(token, url))
+    except OSError as e:
+        return None, f"could not be used ({exe} cannot be run: {e.strerror or e})"
+    try:
+        answer = json.loads(result.stdout)
+    except ValueError:
+        answer = None
+    if not isinstance(answer, dict):
+        return None, (f"could not be used ({exe} did not print one JSON "
+                      f"object, exit {result.returncode})")
+    if answer.get("format") != 1:
+        return None, (f"could not be used ({exe} answered format "
+                      f"{answer.get('format')!r}, this installer reads format 1)")
+    return answer, None
+
+
+def _hv_labels(answer, token):
+    """git-deps's labels of an answer, one `name: reason (fixed in X)` each."""
+    labels = answer.get("labels")
+    lines = []
+    for label in labels if isinstance(labels, list) else []:
+        if isinstance(label, dict):
+            text = (f"{label.get('name') or 'label'}: "
+                    f"{label.get('reason') or '(no reason given)'}")
+            if label.get("fixed_in"):
+                text += f" (fixed in {label['fixed_in']})"
+        else:
+            text = str(label)
+        lines.append("  " + _hv_scrub(text, token))
+    return lines
+
+
+def _hv_resolve(repo, url, requested, token):
+    """(version, tag) to hand over to, or None when git-deps is absent.
+
+    Present: `ok` gives the version and tag; `finding`, `unknown` and
+    `error` exit through _hv_fail with git-deps's message, never falling
+    back to resolving from tags alone. Absent: prints, once a run, that
+    labels were not consulted, and returns None.
+    """
+    global _LABELS_NOT_CONSULTED_SAID
+    answer, why = _hv_ask(url, requested, token)
+    if answer is None:
+        if not _LABELS_NOT_CONSULTED_SAID:
+            _LABELS_NOT_CONSULTED_SAID = True
+            print(f"::warning::git-deps {why}: labels were not consulted; "
+                  "resolving versions from tags alone")
+        return None
+    status = answer.get("status")
+    version, tag = answer.get("version"), answer.get("tag")
+    if status == "ok" and isinstance(version, str) and version \
+            and isinstance(tag, str) and tag:
+        return version, tag
+    error = _hv_scrub(str(answer.get("error") or ""), token)
+    if status == "finding":
+        what = ("find a version no label rules out of" if requested == "latest"
+                else f"install version {requested} (ruled out by a label) of")
+        _hv_fail(repo, what, "\n".join(_hv_labels(answer, token)))
+    _hv_fail(repo, f"resolve version {requested} (git-deps: {status}) of",
+             error)
+
+
 def handover(argv=None):
     """Hand the update over to the target git-vendored; None when not needed.
 
@@ -2451,8 +2712,11 @@ def handover(argv=None):
     update (`all`, `git-vendored`, or git-vendored's repo), not when
     GIT_VENDORED_HANDOVER is set (it is set for the target's run, so there
     is no loop). The target version is the requested one (latest by
-    default); when it is the installed version (and no --force) nothing is
-    fetched. Otherwise git-vendored is cloned at v<X.Y.Z> into a temporary
+    default), resolved through git-deps when it is present (so `latest` is
+    never a version a label rules out; any answer but `ok` exits non-zero
+    with git-deps's message) and from the tags alone when it is not; when
+    it is the installed version (and no --force) nothing is fetched.
+    Otherwise git-vendored is cloned at v<X.Y.Z> into a temporary
     directory outside the repository, its templates/install runs with the
     same arguments in this directory, the checkout is removed and its exit
     code is this run's. A failure to list or fetch exits non-zero naming the
@@ -2483,20 +2747,26 @@ def handover(argv=None):
     if requested != "latest" and bare == installed and not force:
         return None
     token = _hv_token(bool(registry.get("private")))
-    listed = subprocess.run(["git", "ls-remote", "--tags", url],
-                            capture_output=True, text=True,
-                            env=_hv_git_env(token, url))
-    if listed.returncode != 0:
-        _hv_fail(repo, "list the tags of", _hv_scrub(listed.stderr, token))
-    version = _hv_pick(listed.stdout, requested)
-    if version is None:
-        _hv_fail(repo, f"find version {requested} in", "")
+    picked = _hv_resolve(repo, url, requested, token)
+    if picked is not None:
+        version, tag = picked
+    else:
+        listed = subprocess.run(["git", "ls-remote", "--tags", url],
+                                capture_output=True, text=True,
+                                env=_hv_git_env(token, url))
+        if listed.returncode != 0:
+            _hv_fail(repo, "list the tags of",
+                     _hv_scrub(listed.stderr, token))
+        version = _hv_pick(listed.stdout, requested)
+        if version is None:
+            _hv_fail(repo, f"find version {requested} in", "")
+        tag = f"v{version}"
     if version == installed and not force:
         return None
     checkout = tempfile.mkdtemp(prefix="gv-handover-")
     try:
         cloned = subprocess.run(
-            ["git", "clone", "--depth", "1", "--branch", f"v{version}",
+            ["git", "clone", "--depth", "1", "--branch", tag,
              "--quiet", "-c", "advice.detachedHead=false", url, checkout],
             capture_output=True, text=True, env=_hv_git_env(token, url))
         if cloned.returncode != 0:

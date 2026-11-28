@@ -1,0 +1,418 @@
+"""Versions resolve through git-deps when it is present.
+
+The installer asks `git-deps resolve --source git:<url> --request <r>
+--json` and decides from the object's `status`. A stub git-deps (conftest's
+``git_deps_stub``) prints chosen objects; the real git-deps v0.2.0 is cloned
+when the network allows (``real_git_deps``, skipped otherwise). Vendors are
+local repositories (file:// URLs).
+"""
+
+import base64
+import importlib.machinery
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from conftest import git_deps_answer, labels_file
+
+ROOT = Path(__file__).parent.parent
+INSTALL = ROOT / "templates" / "install"
+
+
+def _import_install():
+    filepath = str(INSTALL)
+    loader = importlib.machinery.SourceFileLoader("vendored_install_gd", filepath)
+    spec = importlib.util.spec_from_file_location("vendored_install_gd",
+                                                  filepath, loader=loader)
+    module = importlib.util.module_from_spec(spec)
+    module.__file__ = filepath
+    spec.loader.exec_module(module)
+    return module
+
+
+inst = _import_install()
+
+TOKEN = "s3cret-gd-token"
+
+VENDOR_INSTALL_SH = """#!/bin/bash
+set -euo pipefail
+mkdir -p "$VENDOR_INSTALL_DIR"
+cp "$VENDOR_CHECKOUT/tool.sh" "$VENDOR_INSTALL_DIR/tool.sh"
+echo "$VENDOR_REF" > "$VENDOR_INSTALL_DIR/ref.txt"
+printf '%s\\n' "$VENDOR_INSTALL_DIR/tool.sh" "$VENDOR_INSTALL_DIR/ref.txt" \\
+    > "$VENDOR_MANIFEST"
+"""
+
+
+@pytest.fixture(autouse=True)
+def _fresh_run(monkeypatch):
+    """Each test is a new run: the once-a-run warning is not yet printed."""
+    monkeypatch.setattr(inst, "_LABELS_NOT_CONSULTED_SAID", False)
+
+
+@pytest.fixture
+def adopter(tmp_path, monkeypatch):
+    path = tmp_path / "adopter"
+    (path / ".vendored").mkdir(parents=True)
+    (path / ".vendored" / "config.json").write_text('{"vendors": {}}\n')
+    subprocess.run(["git", "init", "-q", str(path)], check=True)
+    monkeypatch.chdir(path)
+    return path
+
+
+def make_tool(vendor_repo, name="tool", versions=("1.0.0", "1.1.0")):
+    """A vendor with one tagged commit per version; returns (repo, {v: sha})."""
+    repo = vendor_repo(name)
+    repo.write("install.sh", VENDOR_INSTALL_SH)
+    shas = {}
+    for v in versions:
+        repo.write("tool.sh", f"echo {v}\n")
+        repo.commit(v)
+        shas[v] = repo.tag(f"v{v}")
+    return repo, shas
+
+
+def ok(version, sha, **fields):
+    return git_deps_answer("ok", version, f"v{version}", sha, **fields)
+
+
+def finding(version, sha, *labels, **fields):
+    return git_deps_answer(
+        "finding", version, f"v{version}" if version else None, sha,
+        labels=[{"name": n, "reason": r, "fixed_in": f, "date": "2026-11-28"}
+                for n, r, f in labels], exit_code=1, **fields)
+
+
+def _main(monkeypatch, *args):
+    monkeypatch.setattr(sys, "argv", ["install", *args])
+    inst.main()
+
+
+def porcelain(path):
+    return subprocess.run(["git", "status", "--porcelain", "--ignored"],
+                          cwd=str(path), capture_output=True, text=True).stdout
+
+
+# ── finding git-deps ──────────────────────────────────────────────────────
+
+class TestFind:
+    def test_installed_vendor_wins_over_path(self, adopter, git_deps_stub):
+        git_deps_stub({}, where="path")
+        git_deps_stub({}, where="installed")
+        assert inst.find_git_deps() == inst.GIT_DEPS_INSTALLED
+
+    def test_on_path(self, adopter, git_deps_stub):
+        stub = git_deps_stub({}, where="path")
+        assert inst.find_git_deps() == str(stub.path)
+
+    def test_absent(self, adopter, no_git_deps):
+        assert inst.find_git_deps() is None
+
+
+# ── answers ───────────────────────────────────────────────────────────────
+
+class TestAnswers:
+    def test_ok_uses_version_tag_sha_and_tolerates_unknown_fields(
+            self, vendor_repo, adopter, git_deps_stub, capsys):
+        repo, shas = make_tool(vendor_repo, versions=("1.0.0",))
+        stub = git_deps_stub({"latest": ok("1.0.0", shas["1.0.0"],
+                                           future_field={"x": 1})})
+        got = inst.resolve_version("tool", repo.url, "latest", "")
+        assert got == inst.Resolved("1.0.0", "v1.0.0", shas["1.0.0"])
+        (call,) = stub.calls()
+        assert call["argv"] == ["resolve", "--source", f"git:{repo.url}",
+                                "--request", "latest", "--json"]
+        assert "labels were not consulted" not in capsys.readouterr().out
+
+    def test_requested_version_passed_as_request(self, vendor_repo, adopter,
+                                                 git_deps_stub):
+        repo, shas = make_tool(vendor_repo)
+        stub = git_deps_stub({"1.0.0": ok("1.0.0", shas["1.0.0"])})
+        got = inst.resolve_version("tool", repo.url, "1.0.0", "")
+        assert got.version == "1.0.0"
+        assert stub.calls()[0]["argv"][4] == "1.0.0"
+        assert len(stub.calls()) == 1  # no passed-over lookup for a pin
+
+    def test_latest_passes_over_a_labelled_newer_version(
+            self, vendor_repo, adopter, git_deps_stub, capsys):
+        repo, shas = make_tool(vendor_repo, versions=("1.0.0", "1.1.0", "1.2.0"))
+        git_deps_stub({
+            "latest": ok("1.0.0", shas["1.0.0"]),
+            "1.2.0": finding("1.2.0", shas["1.2.0"],
+                             ("defect", "crashes on start", "1.3.0")),
+            "1.1.0": git_deps_answer("error", error="weird"),
+        })
+        got = inst.resolve_version("tool", repo.url, "latest", "")
+        assert got.version == "1.0.0"
+        out = capsys.readouterr().out
+        assert ("tool: passed over 1.2.0 (newer than 1.0.0): defect: crashes "
+                "on start (fixed in 1.3.0)") in out
+        assert "tool: passed over 1.1.0 (newer than 1.0.0): ruled out by git-deps" in out
+        assert out.index("1.2.0") < out.index("passed over 1.1.0")
+
+    def test_passed_over_skipped_when_answer_is_not_a_version(
+            self, vendor_repo, adopter, git_deps_stub, capsys):
+        repo, shas = make_tool(vendor_repo)
+        stub = git_deps_stub({"latest": git_deps_answer(
+            "ok", "next", "next", shas["1.1.0"])})
+        got = inst.resolve_version("tool", repo.url, "latest", "")
+        assert got == inst.Resolved("next", "next", shas["1.1.0"])
+        assert len(stub.calls()) == 1
+        assert "passed over" not in capsys.readouterr().out
+
+    def test_finding_by_name_fails_with_labels(self, vendor_repo, adopter,
+                                               git_deps_stub, capsys):
+        repo, shas = make_tool(vendor_repo)
+        git_deps_stub({"1.1.0": finding("1.1.0", shas["1.1.0"],
+                                        ("defect", "bad", "1.2.0"), "odd")})
+        with pytest.raises(SystemExit) as exc:
+            inst.resolve_version("tool", repo.url, "1.1.0", "")
+        assert exc.value.code == 1
+        out = capsys.readouterr().out
+        assert "Version 1.1.0 of tool is ruled out by a label" in out
+        assert "  defect: bad (fixed in 1.2.0)" in out
+
+    def test_finding_for_latest_every_version_ruled_out(
+            self, vendor_repo, adopter, git_deps_stub, capsys):
+        repo, _ = make_tool(vendor_repo)
+        git_deps_stub({"latest": finding(None, None, ("eol", "", None))})
+        with pytest.raises(SystemExit):
+            inst.resolve_version("tool", repo.url, "latest", "")
+        out = capsys.readouterr().out
+        assert "Every version of tool is ruled out by a label" in out
+        assert "  eol: (no reason given)" in out
+
+    @pytest.mark.parametrize("status", ["unknown", "error"])
+    def test_unknown_and_error_fail_and_install_nothing(
+            self, vendor_repo, adopter, git_deps_stub, monkeypatch, capsys,
+            status):
+        repo, _ = make_tool(vendor_repo)
+        before = porcelain(adopter)
+        git_deps_stub({"*": git_deps_answer(status, error="cannot read it",
+                                            exit_code=3)})
+        before = porcelain(adopter)
+        with pytest.raises(SystemExit) as exc:
+            _main(monkeypatch, repo.url)
+        assert exc.value.code == 1
+        out = capsys.readouterr().out
+        assert "cannot read it" in out
+        assert "::error::" in out
+        assert "labels were not consulted" not in out
+        assert porcelain(adopter) == before
+        assert not (adopter / ".vendored" / "manifests").exists()
+
+    def test_error_without_message_names_status(self, vendor_repo, adopter,
+                                                git_deps_stub, capsys):
+        repo, _ = make_tool(vendor_repo)
+        git_deps_stub({"*": git_deps_answer("strange")})
+        with pytest.raises(SystemExit):
+            inst.resolve_version("tool", repo.url, "2.0.0", "")
+        assert "version 2.0.0 of tool" in capsys.readouterr().out
+        git_deps_stub({"*": git_deps_answer("unknown")})
+        with pytest.raises(SystemExit):
+            inst.resolve_version("tool", repo.url, "latest", "")
+
+    def test_ok_without_fields_fails(self, vendor_repo, adopter, git_deps_stub,
+                                     capsys):
+        repo, _ = make_tool(vendor_repo)
+        git_deps_stub({"*": git_deps_answer("ok", "1.0.0")})
+        with pytest.raises(SystemExit):
+            inst.resolve_version("tool", repo.url, "latest", "")
+        assert "no version, tag or sha" in capsys.readouterr().out
+
+    def test_label_text_non_dict(self):
+        assert inst.label_text("plain") == "plain"
+        assert inst.answer_labels(None) == []
+        assert inst.answer_labels({"labels": "x"}) == []
+
+
+# ── treated as absent ─────────────────────────────────────────────────────
+
+class TestUnusable:
+    @pytest.mark.parametrize("answer,why", [
+        (dict(git_deps_answer(), format=2), "answered format 2"),
+        ("not json at all", "did not print one JSON object"),
+        ("[1, 2]", "did not print one JSON object"),
+        ('{"format": 1}\n{"format": 1}', "did not print one JSON object"),
+    ])
+    def test_falls_back_with_reason(self, vendor_repo, adopter, git_deps_stub,
+                                    capsys, answer, why):
+        repo, shas = make_tool(vendor_repo)
+        git_deps_stub({"*": answer})
+        got = inst.resolve_version("tool", repo.url, "latest", "")
+        assert got == inst.Resolved("1.1.0", "v1.1.0", shas["1.1.0"])
+        out = capsys.readouterr().out
+        assert "::warning::git-deps could not be used (" in out
+        assert why in out
+        assert "labels were not consulted" in out
+
+    def test_not_executable(self, vendor_repo, adopter, git_deps_stub, capsys):
+        repo, _ = make_tool(vendor_repo)
+        git_deps_stub({"*": ok("1.0.0", "0" * 40)}, mode=0o644)
+        assert inst.resolve_version("tool", repo.url, "latest", "").version == "1.1.0"
+        out = capsys.readouterr().out
+        assert "cannot be run" in out and "labels were not consulted" in out
+
+    def test_failing_without_output(self, vendor_repo, adopter, git_deps_stub,
+                                    capsys):
+        repo, _ = make_tool(vendor_repo)
+        git_deps_stub({"*": "", "exit": 4})
+        assert inst.resolve_version("tool", repo.url, "latest", "").version == "1.1.0"
+        assert "exit 4" in capsys.readouterr().out
+
+
+# ── absent ────────────────────────────────────────────────────────────────
+
+class TestAbsent:
+    def test_resolves_exactly_as_from_tags_and_warns_once(
+            self, vendor_repo, adopter, no_git_deps, capsys):
+        repo, shas = make_tool(vendor_repo)
+        repo.tag("v1.1.0-rc1")
+        repo.tag("latest")
+        tags = inst.list_tags(repo.url, "")
+        for request in ("latest", "1.0.0"):
+            expected, _ = inst.pick_version(tags, request)
+            assert inst.resolve_version("tool", repo.url, request, "") == expected
+        out = capsys.readouterr().out
+        assert out.count("labels were not consulted") == 1
+        assert ("::warning::git-deps not found (no .vendored/pkg/git-deps/"
+                "git-deps, no git-deps on PATH): labels were not consulted; "
+                "resolving versions from tags alone") in out
+
+    def test_install_without_git_deps(self, vendor_repo, adopter, no_git_deps,
+                                      monkeypatch, capsys):
+        repo, shas = make_tool(vendor_repo)
+        _main(monkeypatch, repo.url)
+        manifests = adopter / ".vendored" / "manifests"
+        assert (manifests / "tool.version").read_text() == "1.1.0\n"
+        assert (manifests / "tool.commit").read_text() == shas["1.1.0"] + "\n"
+        assert capsys.readouterr().out.count("labels were not consulted") == 1
+
+    def test_prefixed_tags_resolve_from_tags(self, vendor_repo, adopter,
+                                             git_deps_stub, capsys):
+        repo, _ = make_tool(vendor_repo)
+        repo.write("tool.sh", "component\n")
+        sha = repo.commit("component")
+        repo.tag("comp/v3.0.0")
+        stub = git_deps_stub({"*": git_deps_answer("unknown")})
+        got = inst.resolve_version("tool", repo.url, "latest", "", prefix="comp/")
+        assert got == inst.Resolved("3.0.0", "comp/v3.0.0", sha)
+        assert stub.calls() == []
+        out = capsys.readouterr().out
+        assert "labels are not consulted for prefixed tags" in out
+        assert "labels were not consulted;" not in out
+
+
+# ── the token ─────────────────────────────────────────────────────────────
+
+class TestToken:
+    def test_token_only_in_env_and_never_printed(self, vendor_repo, adopter,
+                                                 git_deps_stub, capsys):
+        repo, shas = make_tool(vendor_repo)
+        basic = base64.b64encode(f"x-access-token:{TOKEN}".encode()).decode()
+        stub = git_deps_stub({
+            "latest": ok("1.0.0", shas["1.0.0"]),
+            "1.1.0": finding("1.1.0", shas["1.1.0"],
+                             ("defect", f"leaks {TOKEN}", None)),
+        })
+        inst.resolve_version("tool", repo.url, "latest", TOKEN)
+        for call in stub.calls():
+            assert not any(TOKEN in a or basic in a for a in call["argv"])
+            env = call["env"]
+            assert env["GIT_TERMINAL_PROMPT"] == "0"
+            n = int(env["GIT_CONFIG_COUNT"])
+            keys = {env[f"GIT_CONFIG_KEY_{i}"] for i in range(n)}
+            assert f"http.{repo.url}.extraHeader" in keys
+            values = [env[f"GIT_CONFIG_VALUE_{i}"] for i in range(n)]
+            assert f"Authorization: Basic {basic}" in values
+        out = capsys.readouterr().out
+        assert TOKEN not in out and "leaks ***" in out
+
+    def test_error_text_scrubbed(self, vendor_repo, adopter, git_deps_stub,
+                                 capsys):
+        repo, _ = make_tool(vendor_repo)
+        git_deps_stub({"*": git_deps_answer("unknown", error=f"fatal {TOKEN}")})
+        with pytest.raises(SystemExit):
+            inst.resolve_version("tool", repo.url, "latest", TOKEN)
+        out = capsys.readouterr().out
+        assert TOKEN not in out and "fatal ***" in out
+
+
+# ── installs through git-deps ─────────────────────────────────────────────
+
+class TestInstall:
+    def test_add_and_update_use_git_deps_answer(self, vendor_repo, adopter,
+                                                git_deps_stub, monkeypatch,
+                                                capsys):
+        repo, shas = make_tool(vendor_repo)
+        stub = git_deps_stub({"latest": ok("1.0.0", shas["1.0.0"]),
+                              "1.1.0": finding("1.1.0", shas["1.1.0"],
+                                               ("defect", "bad", "1.2.0"))})
+        _main(monkeypatch, repo.url)
+        manifests = adopter / ".vendored" / "manifests"
+        assert (manifests / "tool.version").read_text() == "1.0.0\n"
+        assert (adopter / ".vendored/pkg/tool/tool.sh").read_text() == "echo 1.0.0\n"
+        _main(monkeypatch, "tool")
+        out = capsys.readouterr().out
+        assert "tool: already at v1.0.0, skipping" in out
+        assert "passed over 1.1.0" in out
+        assert len([c for c in stub.calls() if c["argv"][4] == "latest"]) == 2
+
+    def test_auto_installed_dep_resolves_through_git_deps(
+            self, vendor_repo, adopter, git_deps_stub, monkeypatch, capsys):
+        dep, dep_shas = make_tool(vendor_repo, "dep")
+        repo, shas = make_tool(vendor_repo, versions=("1.0.0",))
+        repo.write("deps.json", json.dumps({"dep": {"repo": dep.url}}))
+        repo.commit("deps")
+        sha = repo.tag("v2.0.0")
+        stub = git_deps_stub({})
+        stub.set({f"git:{repo.url} latest": ok("2.0.0", sha),
+                  f"git:{dep.url} latest": ok("1.0.0", dep_shas["1.0.0"]),
+                  f"git:{dep.url} 1.1.0": finding("1.1.0", dep_shas["1.1.0"],
+                                                  ("defect", "dep bad", None))})
+        _main(monkeypatch, repo.url, "--deps", "install")
+        manifests = adopter / ".vendored" / "manifests"
+        assert (manifests / "dep.version").read_text() == "1.0.0\n"
+        assert (manifests / "tool.version").read_text() == "2.0.0\n"
+        assert f"git:{dep.url}" in [c["argv"][2] for c in stub.calls()]
+        assert "dep: passed over 1.1.0 (newer than 1.0.0): defect: dep bad" in \
+            capsys.readouterr().out
+
+
+# ── the real git-deps v0.2.0 ──────────────────────────────────────────────
+
+class TestRealGitDeps:
+    def test_latest_resolves_past_a_labelled_newest_tag(
+            self, vendor_repo, adopter, real_git_deps, monkeypatch, capsys):
+        repo, shas = make_tool(vendor_repo)
+        repo.write("git-deps.labels.json", labels_file(**{"v1.1.0": [
+            ("defect", "no install works", "1.2.0", shas["1.1.0"])]}))
+        repo.commit("label v1.1.0")
+        monkeypatch.setenv("PATH", f"{real_git_deps.parent}{os.pathsep}"
+                                   f"{os.environ['PATH']}")
+        got = inst.resolve_version("tool", repo.url, "latest", "")
+        assert got == inst.Resolved("1.0.0", "v1.0.0", shas["1.0.0"])
+        out = capsys.readouterr().out
+        assert ("tool: passed over 1.1.0 (newer than 1.0.0): defect: no "
+                "install works (fixed in 1.2.0)") in out
+
+        _main(monkeypatch, repo.url)
+        manifests = adopter / ".vendored" / "manifests"
+        assert (manifests / "tool.version").read_text() == "1.0.0\n"
+        assert (manifests / "tool.commit").read_text() == shas["1.0.0"] + "\n"
+
+    def test_requested_version_without_tag_is_an_error(
+            self, vendor_repo, adopter, real_git_deps, monkeypatch, capsys):
+        repo, _ = make_tool(vendor_repo)
+        monkeypatch.setenv("PATH", f"{real_git_deps.parent}{os.pathsep}"
+                                   f"{os.environ['PATH']}")
+        with pytest.raises(SystemExit) as exc:
+            inst.resolve_version("tool", repo.url, "9.9.9", "")
+        assert exc.value.code == 1
+        assert "::error::git-deps could not resolve version 9.9.9" in \
+            capsys.readouterr().out
