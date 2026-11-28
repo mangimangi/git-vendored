@@ -614,3 +614,211 @@ class TestLabelled:
         _main(monkeypatch, repo.url, "--version", "1.1.0", "--allow-labelled")
         version = adopter / ".vendored" / "manifests" / "tool.version"
         assert version.read_text() == "1.1.0\n"
+
+
+# ── an install at a git-deps override ─────────────────────────────────────
+
+def overridden(ref, sha, version=None, tag=None):
+    return git_deps_answer("ok", version, tag, sha, overridden=True,
+                           override=ref)
+
+
+@pytest.fixture
+def remote(adopter, tmp_path):
+    """adopter gets a commit and a bare origin; returns a refs reader."""
+    bare = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+
+    def git(*args):
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t",
+             "-c", "commit.gpgsign=false", *args], cwd=str(adopter),
+            capture_output=True, text=True, check=True).stdout
+    git("add", "-A")
+    git("commit", "-q", "-m", "base")
+    git("remote", "add", "origin", str(bare))
+    git("push", "-q", "origin", "HEAD:refs/heads/main")
+
+    def refs():
+        return subprocess.run(["git", "--git-dir", str(bare), "for-each-ref"],
+                              capture_output=True, text=True).stdout
+    return refs
+
+
+@pytest.fixture
+def gh_log(tmp_path, monkeypatch):
+    """A gh on PATH that records each call; returns the log path."""
+    bindir = tmp_path / "gh-bin"
+    bindir.mkdir()
+    log = tmp_path / "gh.log"
+    (bindir / "gh").write_text(f'#!/bin/bash\necho "$*" >> {log}\n')
+    (bindir / "gh").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bindir}{os.pathsep}{os.environ['PATH']}")
+    return log
+
+
+class TestOverride:
+    def _next(self, vendor_repo):
+        """tool at v1.0.0, then a branch `next` one commit on."""
+        repo, shas = make_tool(vendor_repo, versions=("1.0.0",))
+        repo.git("checkout", "-q", "-b", "next")
+        repo.write("tool.sh", "echo next\n")
+        sha = repo.commit("next")
+        repo.git("checkout", "-q", "main")
+        return repo, shas, sha
+
+    @pytest.mark.parametrize("ref_kind", ["branch", "sha"])
+    def test_installs_the_ref_and_records_ref_and_sha(
+            self, vendor_repo, adopter, git_deps_stub, monkeypatch, capsys,
+            ref_kind):
+        repo, _, sha = self._next(vendor_repo)
+        ref = "next" if ref_kind == "branch" else sha
+        git_deps_stub({"*": overridden(ref, sha)})
+        _main(monkeypatch, repo.url)
+        manifests = adopter / ".vendored" / "manifests"
+        assert (manifests / "tool.version").read_text() == f"{ref}\n"
+        assert (manifests / "tool.commit").read_text() == f"{sha}\n"
+        pkg = adopter / ".vendored" / "pkg" / "tool"
+        assert (pkg / "tool.sh").read_text() == "echo next\n"
+        assert (pkg / "ref.txt").read_text() == f"{ref}\n"  # VENDOR_REF
+        out = capsys.readouterr().out
+        assert (f"::warning::{repo.url}: installing override {ref} ({sha}), "
+                "not a release; labels not consulted") in out
+        assert "passed over" not in out
+        assert f"new_version={ref}" in out
+
+    def test_tag_ref_gives_install_sh_the_bare_version(
+            self, vendor_repo, adopter, git_deps_stub, monkeypatch, tmp_path):
+        repo, shas = make_tool(vendor_repo, versions=("1.0.0",))
+        repo.write("install.sh", VENDOR_INSTALL_SH.replace(
+            'echo "$VENDOR_REF"', 'echo "$VENDOR_REF $1"'))
+        repo.commit("args")
+        sha = repo.tag("v1.1.0")
+        git_deps_stub({"*": overridden("v1.1.0", sha, "1.1.0", "v1.1.0")})
+        _main(monkeypatch, repo.url)
+        pkg = adopter / ".vendored" / "pkg" / "tool"
+        assert (pkg / "ref.txt").read_text() == "v1.1.0 1.1.0\n"
+        version = adopter / ".vendored" / "manifests" / "tool.version"
+        assert version.read_text() == "v1.1.0\n"
+
+    def test_update_skips_only_when_ref_and_sha_are_recorded(
+            self, vendor_repo, adopter, git_deps_stub, monkeypatch, capsys):
+        repo, shas, sha = self._next(vendor_repo)
+        stub = git_deps_stub({"*": ok("1.0.0", shas["1.0.0"])})
+        _main(monkeypatch, repo.url)
+        stub.set({"*": overridden("next", sha)})
+        _main(monkeypatch, "tool")
+        manifests = adopter / ".vendored" / "manifests"
+        assert (manifests / "tool.version").read_text() == "next\n"
+        capsys.readouterr()
+        _main(monkeypatch, "tool")
+        assert (f"tool: already at override next ({sha}), skipping"
+                in capsys.readouterr().out)
+        # The branch moves: same ref, new commit, installed again.
+        repo.git("checkout", "-q", "next")
+        repo.write("tool.sh", "echo next2\n")
+        sha2 = repo.commit("next2")
+        repo.git("checkout", "-q", "main")
+        stub.set({"*": overridden("next", sha2)})
+        _main(monkeypatch, "tool")
+        assert (manifests / "tool.commit").read_text() == f"{sha2}\n"
+        assert (adopter / ".vendored/pkg/tool/tool.sh").read_text() == \
+            "echo next2\n"
+
+    def test_answer_without_ref_or_sha_fails(self, vendor_repo, adopter,
+                                             git_deps_stub, capsys):
+        repo, _ = make_tool(vendor_repo)
+        git_deps_stub({"*": overridden("next", None)})
+        with pytest.raises(SystemExit):
+            inst.resolve_version("tool", repo.url, "latest", "")
+        assert "no ref or sha" in capsys.readouterr().out
+
+    def test_unknown_commit_fails_to_fetch(self, vendor_repo, adopter,
+                                           git_deps_stub, monkeypatch, capsys):
+        repo, _ = make_tool(vendor_repo)
+        git_deps_stub({"*": overridden("gone", "1" * 40)})
+        with pytest.raises(SystemExit):
+            _main(monkeypatch, repo.url)
+        assert (f"::error::Failed to fetch {repo.url} at gone ({'1' * 40})"
+                in capsys.readouterr().out)
+        assert not (adopter / ".vendored" / "manifests").exists()
+
+    def test_other_vendor_in_the_same_run_resolves_normally(
+            self, vendor_repo, adopter, git_deps_stub, monkeypatch, capsys):
+        tool, _, next_sha = self._next(vendor_repo)
+        other, other_shas = make_tool(vendor_repo, "other")
+        stub = git_deps_stub({})
+        stub.set({"*": ok("1.0.0", other_shas["1.0.0"])})
+        _main(monkeypatch, other.url)
+        stub.set({f"git:{tool.url} latest": ok("1.0.0", tool.rev("v1.0.0"))})
+        _main(monkeypatch, tool.url)
+        stub.set({
+            f"git:{tool.url} latest": overridden("next", next_sha),
+            f"git:{other.url} latest": ok("1.0.0", other_shas["1.0.0"]),
+            f"git:{other.url} 1.1.0": finding("1.1.0", other_shas["1.1.0"],
+                                              ("defect", "other bad", None)),
+        })
+        capsys.readouterr()
+        _main(monkeypatch, "all")
+        manifests = adopter / ".vendored" / "manifests"
+        assert (manifests / "tool.version").read_text() == "next\n"
+        assert (manifests / "other.version").read_text() == "1.0.0\n"
+        out = capsys.readouterr().out
+        assert "other: passed over 1.1.0 (newer than 1.0.0): defect: other bad" in out
+        assert "tool: installing override next" in out
+        assert '"overridden": true' in out
+
+    def test_pr_refused_early_while_overrides_set(
+            self, vendor_repo, adopter, git_deps_stub, remote, gh_log,
+            monkeypatch, capsys):
+        repo, _, sha = self._next(vendor_repo)
+        stub = git_deps_stub({"*": overridden("next", sha)})
+        monkeypatch.setenv("GIT_DEPS_OVERRIDES", f"{repo.url}=next")
+        before_refs, before_tree = remote(), porcelain(adopter)
+        with pytest.raises(SystemExit) as exc:
+            _main(monkeypatch, repo.url, "--pr")
+        assert exc.value.code == 1
+        out = capsys.readouterr().out
+        assert "--pr is refused while GIT_DEPS_OVERRIDES is set" in out
+        assert "Nothing was changed." in out
+        assert stub.calls() == []
+        assert remote() == before_refs and porcelain(adopter) == before_tree
+        assert not gh_log.exists()
+
+    def test_pr_backstop_refuses_an_overridden_result(
+            self, vendor_repo, adopter, git_deps_stub, remote, gh_log,
+            monkeypatch, capsys):
+        # The variable is unset, so the early check passes; the answer is
+        # still an override, and the pull request is refused before a push.
+        repo, _, sha = self._next(vendor_repo)
+        git_deps_stub({"*": overridden("next", sha)})
+        before_refs = remote()
+        with pytest.raises(SystemExit) as exc:
+            _main(monkeypatch, repo.url, "--pr")
+        assert exc.value.code == 1
+        out = capsys.readouterr().out
+        assert ("::error::No pull request: tool installed at a git-deps "
+                "override") in out
+        assert remote() == before_refs
+        assert not gh_log.exists()
+        branches = subprocess.run(["git", "branch", "--list"], cwd=str(adopter),
+                                  capture_output=True, text=True).stdout
+        assert "chore/" not in branches
+
+    def test_real_git_deps_override(self, vendor_repo, adopter, real_git_deps,
+                                    monkeypatch, capsys):
+        repo, _, sha = self._next(vendor_repo)
+        monkeypatch.setenv("PATH", f"{real_git_deps.parent}{os.pathsep}"
+                                   f"{os.environ['PATH']}")
+        for ref in ("next", sha):
+            monkeypatch.setenv("GIT_DEPS_OVERRIDES", f"{repo.url}={ref}")
+            if ref == "next":
+                _main(monkeypatch, repo.url)
+            else:
+                _main(monkeypatch, "tool")
+            manifests = adopter / ".vendored" / "manifests"
+            assert (manifests / "tool.version").read_text() == f"{ref}\n"
+            assert (manifests / "tool.commit").read_text() == f"{sha}\n"
+            assert (adopter / ".vendored/pkg/tool/tool.sh").read_text() == \
+                "echo next\n"
+            assert f"installing override {ref} ({sha})" in capsys.readouterr().out

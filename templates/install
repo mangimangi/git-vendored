@@ -44,6 +44,11 @@ Environment:
     GITHUB_TOKEN     - Auth for public repos; opens the PR in --pr mode when
                        no write token is set (such a PR gets no checks)
     GH_TOKEN         - Fallback auth token
+    GIT_DEPS_OVERRIDES - Read by git-deps, never by this installer: a vendor
+                       git-deps answers as overridden is fetched at the
+                       override's commit, its manifest records the ref and
+                       the sha, and a warning says so. --pr is refused while
+                       it is set (only whether it is set is checked).
 
     The arguments can also be given through the environment (command-line
     arguments win):
@@ -422,8 +427,27 @@ def list_tags(repo, token):
 
 # ── Vendor checkout ───────────────────────────────────────────────────────
 
+def _fetch_commit(url, commit, checkout, token):
+    """Fetch exactly `commit` of `url` into `checkout` and check it out.
+
+    `git init` + `git fetch --depth 1 <url> <commit>` + a checkout of
+    FETCH_HEAD: how an override is fetched, so the installed commit is the
+    one git-deps named, whether its ref is a branch, a tag or a sha.
+    """
+    env = _git_env(token, url)
+    for cmd in (["git", "init", "-q", checkout],
+                ["git", "-C", checkout, "fetch", "--depth", "1", "--quiet",
+                 url, commit],
+                ["git", "-C", checkout, "-c", "advice.detachedHead=false",
+                 "checkout", "-q", "FETCH_HEAD"]):
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        if result.returncode != 0:
+            return result
+    return result
+
+
 @contextlib.contextmanager
-def fetch_vendor(repo, tag, token, commit=None):
+def fetch_vendor(repo, tag, token, commit=None, by_commit=False):
     """Fetch a vendor once with git at `tag`; yield the checkout's path.
 
     A shallow clone of that one ref into a temporary directory outside the
@@ -431,17 +455,23 @@ def fetch_vendor(repo, tag, token, commit=None):
     error). The token is handed to git for this one command only. With
     `commit`, the checkout's HEAD must be that commit (the tag did not move
     between listing and fetching), so the recorded commit is the installed one.
+    With `by_commit` (an override), `commit` itself is fetched (`tag` is
+    the override's ref, for messages).
     """
     checkout = tempfile.mkdtemp(prefix="gv-vendor-")
     try:
         url = vendor_git_url(repo)
-        result = subprocess.run(
-            ["git", "clone", "--depth", "1", "--branch", tag, "--quiet",
-             "-c", "advice.detachedHead=false", url, checkout],
-            capture_output=True, text=True, env=_git_env(token, url),
-        )
+        if by_commit:
+            result = _fetch_commit(url, commit, checkout, token)
+        else:
+            result = subprocess.run(
+                ["git", "clone", "--depth", "1", "--branch", tag, "--quiet",
+                 "-c", "advice.detachedHead=false", url, checkout],
+                capture_output=True, text=True, env=_git_env(token, url),
+            )
         if result.returncode != 0:
-            print(f"::error::Failed to fetch {repo} at {tag}")
+            at = f"{tag} ({commit})" if by_commit else tag
+            print(f"::error::Failed to fetch {repo} at {at}")
             detail = _scrub(result.stderr, token)
             if detail:
                 print(detail)
@@ -479,7 +509,17 @@ def _read_json(path):
 
 # ── Version resolution ────────────────────────────────────────────────────
 
-Resolved = collections.namedtuple("Resolved", "version tag commit")
+# version: what install.sh is given (and, unless overridden, recorded); tag:
+# the ref fetched (VENDOR_REF); commit: its sha. override: the ref a git-deps
+# override (GIT_DEPS_OVERRIDES) named, else None; it is fetched by commit and
+# recorded as the manifest's version.
+Resolved = collections.namedtuple("Resolved", "version tag commit override",
+                                  defaults=(None,))
+
+
+def recorded_version(resolved):
+    """What the manifest records: the override's ref, else the version."""
+    return resolved.override or resolved.version
 
 
 def _parse_version(text):
@@ -644,6 +684,25 @@ def _say_passed_over(vendor_name, repo, resolved, token):
               f"{resolved.version}): {_scrub(why, token)}")
 
 
+def _overridden(vendor_name, answer):
+    """Resolved for an override (`"overridden": true`), or None.
+
+    The commit is the answer's sha and the ref its `override` (a branch, a
+    tag or a sha), recorded as the manifest's version; install.sh is given
+    the bare version when the ref is a vX.Y.Z tag, else the ref. Labels are
+    not consulted: git-deps does not read them for an overridden source.
+    """
+    ref, sha = answer.get("override"), answer.get("sha")
+    if not (isinstance(ref, str) and ref and isinstance(sha, str) and sha):
+        return None
+    version = answer.get("version")
+    if not (isinstance(version, str) and version):
+        version = ref
+    print(f"::warning::{vendor_name}: installing override {ref} ({sha}), "
+          "not a release; labels not consulted")
+    return Resolved(version, ref, sha, ref)
+
+
 def _resolved_from(answer):
     """Resolved from an `ok` answer, or None when it lacks a field."""
     fields = [answer.get(k) for k in ("version", "tag", "sha")]
@@ -720,7 +779,12 @@ def resolve_with_git_deps(vendor_name, repo, requested_version, token, answer,
     """
     status = answer.get("status")
     error = _scrub(str(answer.get("error") or ""), token)
-    if status == "ok":
+    if status == "ok" and answer.get("overridden") is True:
+        resolved = _overridden(vendor_name, answer)
+        if resolved is not None:
+            return resolved
+        error = error or "its override answer has no ref or sha"
+    elif status == "ok":
         resolved = _resolved_from(answer)
         if resolved is not None:
             if requested_version in ("", "latest"):
@@ -1369,7 +1433,8 @@ def install_new_vendor(repo, version, token, name=None, deps_mode=None,
     # Pre-validate: the version's tag, then that tag has an installer
     resolved = resolve_version(repo, repo, version, token,
                                allow_labelled=allow_labelled)
-    with fetch_vendor(repo, resolved.tag, token, resolved.commit) as checkout:
+    with fetch_vendor(repo, resolved.tag, token, resolved.commit,
+                      by_commit=bool(resolved.override)) as checkout:
         check_install_sh(checkout, repo)
         return _add_from_checkout(repo, resolved, token, name, deps_mode,
                                   installing_set, private, checkout)
@@ -1406,7 +1471,8 @@ def _add_from_checkout(repo, resolved, token, name, deps_mode,
     before_vendors = dict(vendors)
 
     # Run install.sh (no vendor_config for new vendors — they don't have one yet)
-    print(f"Adding {repo} v{resolved_version}...")
+    print(f"Adding {repo} "
+          f"{resolved.override or 'v' + resolved_version}...")
     manifest_files = download_and_run_install(repo, resolved_version, token,
                                               vendor_name=name,
                                               checkout=checkout, ref=ref)
@@ -1469,7 +1535,7 @@ def _add_from_checkout(repo, resolved, token, name, deps_mode,
     if manifest_files:
         validate_manifest(manifest_files)
         write_manifest(new_key, manifest_files)
-        write_manifest_version(new_key, resolved_version)
+        write_manifest_version(new_key, recorded_version(resolved))
         write_manifest_commit(new_key, resolved.commit)
 
     # Cache resolved deps
@@ -1487,19 +1553,27 @@ def _add_from_checkout(repo, resolved, token, name, deps_mode,
 
     print(f"\nAdded vendor: {new_key}")
     print(f"  repo: {new_entry['repo']}")
-    print(f"  version: {resolved_version}")
+    print(f"  version: {recorded_version(resolved)}")
     if manifest_files:
         print(f"  manifest: {len(manifest_files)} files")
     print(f"  protected: {', '.join(new_entry.get('protected', []))}")
     if new_entry.get("allowed"):
         print(f"  allowed: {', '.join(new_entry['allowed'])}")
 
-    return {
-        "vendor": new_key,
-        "old_version": "none",
-        "new_version": resolved_version,
-        "changed": True,
+    return _result(new_key, "none", resolved, True)
+
+
+def _result(vendor_name, old_version, resolved, changed):
+    """One vendor's result; `overridden` marks an install at an override."""
+    result = {
+        "vendor": vendor_name,
+        "old_version": old_version,
+        "new_version": recorded_version(resolved),
+        "changed": changed,
     }
+    if resolved.override:
+        result["overridden"] = True
+    return result
 
 
 def install_existing_vendor(vendor_name, vendor_config, requested_version,
@@ -1522,26 +1596,31 @@ def install_existing_vendor(vendor_name, vendor_config, requested_version,
     token = get_auth_token(vendor_config)
     resolved = resolve_version(vendor_name, repo, requested_version, token,
                                allow_labelled=allow_labelled)
-    target_version = resolved.version
+    target_version = recorded_version(resolved)
     current_version = get_current_version(vendor_name, vendor_config)
+    recorded = read_manifest_commit(vendor_name)
 
-    if current_version == target_version:
-        recorded = read_manifest_commit(vendor_name)
-        if recorded and recorded != resolved.commit:
+    if resolved.override:
+        # A branch moves: at the override only when the ref and the commit
+        # are both the recorded ones.
+        current = (current_version == target_version
+                   and recorded == resolved.commit)
+        at = f"override {resolved.override} ({resolved.commit})"
+    else:
+        current = current_version == target_version
+        at = f"v{target_version}"
+        if current and recorded and recorded != resolved.commit:
             print(f"::warning::{vendor_name}: tag {resolved.tag} now points "
                   f"at {resolved.commit}, recorded {recorded}")
 
-    if current_version == target_version and not force:
-        print(f"{vendor_name}: already at v{target_version}, skipping")
-        return {
-            "vendor": vendor_name,
-            "old_version": current_version or "none",
-            "new_version": target_version,
-            "changed": False,
-        }
+    if current and not force:
+        print(f"{vendor_name}: already at {at}, skipping")
+        return _result(vendor_name, current_version or "none", resolved,
+                       False)
 
     ref = resolved.tag
-    with fetch_vendor(repo, ref, token, resolved.commit) as checkout:
+    with fetch_vendor(repo, ref, token, resolved.commit,
+                      by_commit=bool(resolved.override)) as checkout:
         check_install_sh(checkout, repo)
 
         # Check dependencies for the target version
@@ -1552,7 +1631,8 @@ def install_existing_vendor(vendor_name, vendor_config, requested_version,
 
         print(f"{vendor_name}: {current_version or 'none'} -> {target_version}")
         snapshot = snapshot_vendor_state(vendor_name)
-        manifest_files = download_and_run_install(repo, target_version, token,
+        manifest_files = download_and_run_install(repo, resolved.version,
+                                                  token,
                                                   vendor_name=vendor_name,
                                                   vendor_config=vendor_config,
                                                   checkout=checkout, ref=ref)
@@ -1590,14 +1670,9 @@ def install_existing_vendor(vendor_name, vendor_config, requested_version,
     # Run post-install hook
     is_dogfood = vendor_config.get("dogfood", False)
     install_dir = f".vendored/pkg/{vendor_name}" if not is_dogfood else None
-    run_post_install_hook(vendor_name, install_dir, target_version)
+    run_post_install_hook(vendor_name, install_dir, resolved.version)
 
-    return {
-        "vendor": vendor_name,
-        "old_version": current_version or "none",
-        "new_version": target_version,
-        "changed": True,
-    }
+    return _result(vendor_name, current_version or "none", resolved, True)
 
 
 # ── Output ────────────────────────────────────────────────────────────────
@@ -1816,13 +1891,43 @@ def require_write_token_in_ci(allow_workflow_token=False):
     sys.exit(1)
 
 
+OVERRIDES_ENV = "GIT_DEPS_OVERRIDES"
+
+
+def refuse_pr_under_override():
+    """Fail --pr while GIT_DEPS_OVERRIDES is set, before anything changes.
+
+    An override installs a vendor at an unreleased ref, for a test
+    workspace: such an install is never proposed to a repository (git-deps
+    advises a tool that releases to refuse while it is set). Only whether
+    the variable is set is checked; its value is git-deps's to read.
+    """
+    if not os.environ.get(OVERRIDES_ENV):
+        return
+    print(f"::error::--pr is refused while {OVERRIDES_ENV} is set: an "
+          "override installs a vendor at an unreleased ref, for a test, and "
+          "such an install is never proposed in a pull request.")
+    print(f"Unset {OVERRIDES_ENV} to open a pull request. Nothing was changed.")
+    sys.exit(1)
+
+
 NO_CHECKS_NOTE = (
     "\n\nOpened with the workflow's own token, so no checks will run on "
     f"this pull request; a `{WRITE_TOKEN_ENV}` secret changes that.")
 
 
 def create_pull_request(results):
-    """Create a PR with vendor install changes."""
+    """Create a PR with vendor install changes.
+
+    Never for a vendor installed at an override: that is refused before
+    any branch is made or pushed.
+    """
+    overridden = [r["vendor"] for r in results if r.get("overridden")]
+    if overridden:
+        print(f"::error::No pull request: {', '.join(overridden)} "
+              "installed at a git-deps override (an unreleased ref, for a "
+              "test); nothing was pushed.")
+        sys.exit(1)
     meta = get_pr_metadata(results)
     if meta is None:
         print("No vendor changes to create PR for")
@@ -2403,6 +2508,7 @@ def run(args, parser):
 
     if args.pr:
         require_write_token_in_ci(args.allow_workflow_token)
+        refuse_pr_under_override()
 
     # Migrate monolithic config.json to per-vendor configs/ if needed
     if _should_migrate_config():
@@ -2718,6 +2824,30 @@ def _hv_pick(stdout, requested):
 
 
 _HV_GIT_DEPS = ".vendored/pkg/git-deps/git-deps"
+_HV_COMMIT_FILE = ".vendored/manifests/git-vendored.commit"
+
+
+def _hv_read(path):
+    """A manifest file's stripped text, or "" when it cannot be read."""
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def _hv_fetch_commit(url, sha, checkout, token):
+    """Fetch exactly `sha` into `checkout` (an override): init, fetch, checkout."""
+    env = _hv_git_env(token, url)
+    for cmd in (["git", "init", "-q", checkout],
+                ["git", "-C", checkout, "fetch", "--depth", "1", "--quiet",
+                 url, sha],
+                ["git", "-C", checkout, "-c", "advice.detachedHead=false",
+                 "checkout", "-q", "FETCH_HEAD"]):
+        result = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        if result.returncode != 0:
+            return result
+    return result
 
 
 def _hv_ask(url, requested, token):
@@ -2768,7 +2898,10 @@ def _hv_labels(answer, token):
 
 
 def _hv_resolve(repo, url, requested, token, allow_labelled=False):
-    """(version, tag) to hand over to, or None when git-deps is absent.
+    """(version, tag, sha) to hand over to, or None when git-deps is absent.
+
+    sha is None except under an override (`"overridden": true`): then
+    version and tag are the override's ref and the commit sha is fetched.
 
     Present: `ok` gives the version and tag; `unknown` and `error` exit
     through _hv_fail with git-deps's message, never falling back to
@@ -2789,9 +2922,15 @@ def _hv_resolve(repo, url, requested, token, allow_labelled=False):
         return None
     status = answer.get("status")
     version, tag = answer.get("version"), answer.get("tag")
-    if status == "ok" and isinstance(version, str) and version \
+    ref, sha = answer.get("override"), answer.get("sha")
+    if status == "ok" and answer.get("overridden") is True:
+        if isinstance(ref, str) and ref and isinstance(sha, str) and sha:
+            print(f"::warning::git-vendored: handing over to override {ref} "
+                  f"({sha}), not a release; labels not consulted")
+            return ref, ref, sha
+    elif status == "ok" and isinstance(version, str) and version \
             and isinstance(tag, str) and tag:
-        return version, tag
+        return version, tag, None
     error = _hv_scrub(str(answer.get("error") or ""), token)
     if status == "finding":
         labels = _hv_labels(answer, token)
@@ -2805,7 +2944,7 @@ def _hv_resolve(repo, url, requested, token, allow_labelled=False):
                   "was given:")
             for line in labels:
                 print(f"::warning::{line}")
-            return version, tag
+            return version, tag, None
         _hv_fail(repo, f"install version {requested} (ruled out by a label) of",
                  "\n".join(labels + [
                      f"To install it anyway, name it with --version "
@@ -2847,18 +2986,25 @@ def handover(argv=None):
     url = _hv_url(repo)
     if target not in ("all", _HV_NAME) and _hv_url(target) != url:
         return None
-    try:
-        with open(_HV_VERSION_FILE) as f:
-            installed = f.read().strip()
-    except OSError:
-        installed = ""
+    if "--pr" in argv and os.environ.get("GIT_DEPS_OVERRIDES"):
+        # As main()'s refuse_pr_under_override, before handing over: the
+        # target's installer may predate the rule. Only whether the
+        # variable is set is checked, never its value.
+        print("::error::--pr is refused while GIT_DEPS_OVERRIDES is set: an "
+              "override installs a vendor at an unreleased ref, for a test, "
+              "and such an install is never proposed in a pull request.")
+        print("Unset GIT_DEPS_OVERRIDES to open a pull request. Nothing was "
+              "changed.")
+        sys.exit(1)
+    installed = _hv_read(_HV_VERSION_FILE)
     bare = requested[1:] if requested.startswith("v") else requested
     if requested != "latest" and bare == installed and not force:
         return None
     token = _hv_token(bool(registry.get("private")))
     picked = _hv_resolve(repo, url, requested, token, allow_labelled)
+    sha = None
     if picked is not None:
-        version, tag = picked
+        version, tag, sha = picked
     else:
         listed = subprocess.run(["git", "ls-remote", "--tags", url],
                                 capture_output=True, text=True,
@@ -2870,22 +3016,27 @@ def handover(argv=None):
         if version is None:
             _hv_fail(repo, f"find version {requested} in", "")
         tag = f"v{version}"
-    if version == installed and not force:
+    if version == installed and not force and (
+            sha is None or _hv_read(_HV_COMMIT_FILE) == sha):
         return None
+    shown = f"{tag} ({sha})" if sha else f"v{version}"
     checkout = tempfile.mkdtemp(prefix="gv-handover-")
     try:
-        cloned = subprocess.run(
-            ["git", "clone", "--depth", "1", "--branch", tag,
-             "--quiet", "-c", "advice.detachedHead=false", url, checkout],
-            capture_output=True, text=True, env=_hv_git_env(token, url))
+        if sha is None:
+            cloned = subprocess.run(
+                ["git", "clone", "--depth", "1", "--branch", tag,
+                 "--quiet", "-c", "advice.detachedHead=false", url, checkout],
+                capture_output=True, text=True, env=_hv_git_env(token, url))
+        else:
+            cloned = _hv_fetch_commit(url, sha, checkout, token)
         if cloned.returncode != 0:
-            _hv_fail(repo, f"fetch v{version} of",
+            _hv_fail(repo, f"fetch {shown} of",
                      _hv_scrub(cloned.stderr, token))
         script = os.path.join(checkout, "templates", "install")
         if not os.path.isfile(script):
-            _hv_fail(repo, f"find templates/install at v{version} of", "")
+            _hv_fail(repo, f"find templates/install at {shown} of", "")
         print(f"git-vendored {installed or '(none)'} -> {version}: handing "
-              f"the update over to git-vendored v{version}")
+              f"the update over to git-vendored {shown}")
         sys.stdout.flush()
         env = dict(os.environ, **{HANDOVER_ENV: version})
         code = subprocess.run([sys.executable, script, *argv],

@@ -661,3 +661,75 @@ class TestGitDepsLabelled:
             out = capsys.readouterr().out
             assert "cannot find a version no label rules out of" in out
             assert log(adopter) is None
+
+
+class TestGitDepsOverride:
+    def _next(self, gv):
+        gv.git("checkout", "-q", "-b", "next")
+        gv.write("templates/install", RECORDER + "# next\n")
+        sha = gv.commit("next")
+        gv.git("checkout", "-q", "main")
+        return sha
+
+    @pytest.mark.parametrize("ref_kind", ["branch", "sha"])
+    def test_hands_over_to_the_override_commit(self, gv, adopter,
+                                               git_deps_stub, fresh_run,
+                                               monkeypatch, capsys, ref_kind):
+        sha = self._next(gv)
+        ref = "next" if ref_kind == "branch" else sha
+        git_deps_stub({"*": git_deps_answer("ok", None, None, sha,
+                                            overridden=True, override=ref)})
+        made = spy_mkdtemp(monkeypatch)
+        assert run_handover(["all"]) == 0
+        rec = log(adopter)
+        assert rec["handover"] == ref
+        out = capsys.readouterr().out
+        assert (f"::warning::git-vendored: handing over to override {ref} "
+                f"({sha}), not a release; labels not consulted") in out
+        assert f"handing the update over to git-vendored {ref} ({sha})" in out
+        assert made and not os.path.exists(made[0])
+
+    def test_already_at_the_override(self, gv, adopter, git_deps_stub,
+                                     fresh_run):
+        sha = self._next(gv)
+        (adopter / ".vendored/manifests/git-vendored.version").write_text(
+            "next\n")
+        (adopter / ".vendored/manifests/git-vendored.commit").write_text(
+            sha + "\n")
+        git_deps_stub({"*": git_deps_answer("ok", None, None, sha,
+                                            overridden=True, override="next")})
+        assert inst.handover(["all"]) is None
+        # The branch moved: the recorded commit is not the answer's.
+        (adopter / ".vendored/manifests/git-vendored.commit").write_text(
+            "0" * 40 + "\n")
+        assert run_handover(["all"]) == 0
+        assert log(adopter)["handover"] == "next"
+
+    def test_override_commit_that_cannot_be_fetched(self, gv, adopter,
+                                                    git_deps_stub, fresh_run,
+                                                    capsys):
+        git_deps_stub({"*": git_deps_answer("ok", None, None, "2" * 40,
+                                            overridden=True, override="gone")})
+        assert run_handover(["all"]) == 1
+        assert f"cannot fetch gone ({'2' * 40}) of" in capsys.readouterr().out
+        assert log(adopter) is None
+
+    def test_override_answer_without_sha_fails(self, gv, adopter,
+                                               git_deps_stub, fresh_run,
+                                               capsys):
+        git_deps_stub({"*": git_deps_answer("ok", None, None, None,
+                                            overridden=True, override="next")})
+        assert run_handover(["all"]) == 1
+        assert "git-deps: ok" in capsys.readouterr().out
+
+    def test_pr_refused_while_overrides_set(self, gv, adopter, git_deps_stub,
+                                            fresh_run, monkeypatch, capsys):
+        stub = git_deps_stub({"*": git_deps_answer("ok", "0.2.0", "v0.2.0",
+                                                   "0" * 40)})
+        monkeypatch.setenv("GIT_DEPS_OVERRIDES", "git-vendored=next")
+        assert run_handover(["all", "--pr"]) == 1
+        out = capsys.readouterr().out
+        assert "--pr is refused while GIT_DEPS_OVERRIDES is set" in out
+        assert stub.calls() == [] and log(adopter) is None
+        # Without --pr the handover goes on.
+        assert run_handover(["all"]) == 0

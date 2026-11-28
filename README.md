@@ -131,6 +131,20 @@ A publisher can label a version it released `defect` (it should not be used) or 
 
 **Without git-deps** (none installed or on `PATH`, or one that cannot be run, prints something other than one JSON object, or answers a `format` other than 1), versions resolve from the vendor's tags alone, exactly as before, and one line per run says so: `::warning::git-deps not found (...): labels were not consulted; resolving versions from tags alone`. A labelled version installs as it always did, and `--allow-labelled` has no effect. That never fails an install, so the bootstrap and repositories without git-deps keep working.
 
+#### Installing at an override, for a test
+
+To test a change across two tools before either is released, install one at an unreleased ref (a branch, a tag or a full 40-hex sha) with git-deps's **`GIT_DEPS_OVERRIDES`** (see "Overrides for one run" in git-deps's README). git-deps resolves the variable; git-vendored never reads its value and learns of an override only from `resolve`'s answer (`"overridden": true`). The key is the vendor's URL as git-vendored asks git-deps about it: the git URL of its `repo` (`owner/repo` means `https://github.com/owner/repo.git`, with `.git`).
+
+```bash
+GIT_DEPS_OVERRIDES='https://github.com/mangimangi/git-vendored.git=<sha>' python3 .vendored/install git-vendored
+```
+
+- The vendor is fetched at the override's commit (`git init` and `git fetch --depth 1 <url> <sha>`), whatever kind of ref it is, and its `install.sh` runs from that checkout as for a release, with `VENDOR_REF` set to the ref (the positional version argument is the bare version when the ref is a `vX.Y.Z` tag, else the ref). This installs the ref's files only for a vendor whose `install.sh` installs from `VENDOR_CHECKOUT` (git-vendored's own does).
+- `.vendored/manifests/<vendor>.version` records the ref and `.commit` the sha. The vendor counts as up to date only when both are the recorded ones, so a branch that moved is installed again.
+- One line per overridden vendor says so: `::warning::<vendor>: installing override <ref> (<sha>), not a release; labels not consulted`. Labels are not consulted for it (git-deps does not read them for an overridden source), and `--allow-labelled` does not matter. Any other vendor in the same run resolves as usual, labels included.
+- **`--pr` is refused while `GIT_DEPS_OVERRIDES` is set**, before anything is changed or pushed: an install at an unreleased ref is for a test workspace and is never proposed to a repository. Only whether the variable is set is checked. A pull request is also never opened for a result installed at an override.
+- The handover hands over to an overridden git-vendored commit the same way, which is how an unreleased git-vendored is tested.
+
 The token reaches git-deps only through its environment (the vendor URL's HTTP header, as for git itself), never on its command line, and is removed from anything printed.
 
 ### Which token does what

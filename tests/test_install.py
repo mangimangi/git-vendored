@@ -48,7 +48,7 @@ def fake_fetch(tmp_path_factory, monkeypatch):
     calls = []
 
     @contextlib.contextmanager
-    def _fetch(repo, tag, token, commit=None):
+    def _fetch(repo, tag, token, commit=None, by_commit=False):
         calls.append((repo, tag, commit))
         checkout = tmp_path_factory.mktemp("checkout")
         (checkout / "install.sh").write_text("#!/bin/bash\n")
