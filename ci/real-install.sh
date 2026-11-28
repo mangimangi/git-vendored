@@ -43,6 +43,10 @@
 #              `git-vendored --pr` before changing anything, then installs
 #              git-vendored at that commit: the manifest's version and
 #              .commit are the sha, and the override line is printed.
+#              That install writes main's .vendored/install, so the
+#              candidate re-execs it (--post-install-only): the line,
+#              printed before, must be flushed first or it is lost when
+#              stdout is a file, as here (gv-de3f).
 #              git-vendored is the overridden vendor because its install.sh
 #              installs from VENDOR_CHECKOUT; git-semver's downloads files at
 #              tag v<version>, so it cannot install an unreleased commit.

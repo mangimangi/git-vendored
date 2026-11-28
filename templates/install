@@ -2249,6 +2249,11 @@ def _maybe_reexec():
     new_argv.append("--post-install-only")
 
     print("Coordinator updated on disk, re-executing with new version...")
+    # execv replaces the process without flushing Python's buffers: when
+    # stdout is a pipe or a file (CI, a log) everything printed so far
+    # (the override line among it) would be lost.
+    sys.stdout.flush()
+    sys.stderr.flush()
     os.execv(sys.executable, new_argv)
 
 

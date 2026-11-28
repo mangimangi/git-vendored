@@ -835,3 +835,76 @@ class TestOverride:
             assert (adopter / ".vendored/pkg/tool/tool.sh").read_text() == \
                 "echo next\n"
             assert f"installing override {ref} ({sha})" in capsys.readouterr().out
+
+
+# ── the override line survives the self-bootstrap re-exec ─────────────────
+#
+# gv-de3f: when the overridden vendor is git-vendored, its install.sh writes
+# a new .vendored/install and the installer re-execs it (_maybe_reexec). The
+# override line was printed before that, and os.execv drops Python's buffered
+# stdout when it is a pipe or a file (CI, run_logged's log): the line was
+# lost. These run the installer as a program with stdout piped and Python's
+# buffering on, as CI does.
+
+# An older installer, as released code that knows nothing of overrides: it
+# only says it ran.
+OLD_INSTALLER = """#!/usr/bin/env python3
+print("old installer ran: " + " ".join(__import__("sys").argv[1:]))
+"""
+
+GV_INSTALL_SH = """#!/bin/bash
+set -euo pipefail
+cp "$VENDOR_CHECKOUT/old-install" .vendored/install
+printf '%s\\n' .vendored/install > "$VENDOR_MANIFEST"
+"""
+
+
+def _run_buffered(*args):
+    """templates/install as a program in cwd, stdout piped, buffered."""
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+    return subprocess.run([sys.executable, str(INSTALL), *args],
+                          capture_output=True, text=True, env=env)
+
+
+class TestOverrideLineBeforeReexec:
+    def test_git_vendored_overriding_itself_prints_the_line_once(
+            self, vendor_repo, adopter, git_deps_stub):
+        repo = vendor_repo("git-vendored")
+        repo.write("install.sh", GV_INSTALL_SH)
+        repo.write("old-install", OLD_INSTALLER)
+        sha = repo.commit("older installer")
+        # Installed and registered, as after the bootstrap: the installed
+        # .vendored/install is this branch's, the override's is older.
+        (adopter / ".vendored" / "install").write_text(INSTALL.read_text())
+        (adopter / ".vendored" / "config.json").write_text(json.dumps(
+            {"vendors": {"git-vendored": {"repo": repo.url}}}))
+        git_deps_stub({"*": overridden(sha, sha)})
+        result = _run_buffered("git-vendored")
+        assert result.returncode == 0, result.stdout + result.stderr
+        out = result.stdout
+        # The re-exec happened: the older installer ran, and printed
+        # nothing about overrides.
+        assert "Coordinator updated on disk, re-executing" in out
+        assert "old installer ran:" in out and "--post-install-only" in out
+        line = (f"::warning::git-vendored: installing override {sha} ({sha}), "
+                "not a release; labels not consulted")
+        assert out.count(line) == 1
+        assert out.count("installing override") == 1
+        assert out.index(line) < out.index("old installer ran:")
+        manifests = adopter / ".vendored" / "manifests"
+        assert (manifests / "git-vendored.version").read_text() == f"{sha}\n"
+        assert (manifests / "git-vendored.commit").read_text() == f"{sha}\n"
+
+    def test_other_vendor_overridden_prints_the_line_once(
+            self, vendor_repo, adopter, git_deps_stub):
+        repo, _ = make_tool(vendor_repo, versions=("1.0.0",))
+        repo.git("checkout", "-q", "-b", "next")
+        repo.write("tool.sh", "echo next\n")
+        sha = repo.commit("next")
+        git_deps_stub({"*": overridden("next", sha)})
+        result = _run_buffered(repo.url)
+        assert result.returncode == 0, result.stdout + result.stderr
+        out = result.stdout
+        assert "re-executing" not in out
+        assert out.count(f"tool: installing override next ({sha})") == 1
+        assert out.count("installing override") == 1
