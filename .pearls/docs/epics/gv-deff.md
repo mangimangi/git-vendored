@@ -24,22 +24,22 @@ On 2026-11-28 it took four rounds of runs, three hand-opened pull requests and t
 
 ## What ships
 
-- The update hands over to the target version
+- The update hands over to the target version — **gv-deff.1**
   - vehicle: type: issue
   - source repo: git-vendored
   - target repo: git-vendored
   - affected surface: `templates/install` (or a new small entry point under `templates/`), `install.sh`, `ci/update-vendored.sh`, `tests/`, `README.md`, `docs/`
-- `all` covers an unregistered git-vendored
+- `all` covers an unregistered git-vendored — **gv-deff.2** (blocked by gv-deff.1)
   - vehicle: type: issue
   - source repo: git-vendored
   - target repo: git-vendored
   - affected surface: `templates/install` (`load_config` and the update path), `tests/`
-- A real install runs in CI before a release
+- A real install runs in CI before a release — **gv-deff.3** (blocked by gv-deff.1)
   - vehicle: type: issue
   - source repo: git-vendored
   - target repo: git-vendored
   - affected surface: `.vendored/configs/git-cicd.json`, generated workflows, `ci/` (a new step script with bats tests), `README.md`, `AGENTS.md`
-- v0.0.32 and v0.0.33 are labelled `defect`
+- v0.0.32 and v0.0.33 are labelled `defect` — **gv-deff.4**
   - vehicle: type: issue
   - source repo: git-vendored
   - target repo: git-vendored
@@ -52,3 +52,29 @@ On 2026-11-28 it took four rounds of runs, three hand-opened pull requests and t
 - The new job is in the config and the generated workflows, and passes on this unit's pull request.
 - `git-deps.labels.json` holds a `defect` label for `v0.0.32` and `v0.0.33` with `fixed_in` 0.0.34.
 - `.vendored/pkg/git-cicd/git-cicd check --setup` and `git-cicd verify` pass.
+
+## Issues
+
+| ID | Scope |
+|---|---|
+| gv-deff.1 | Handover in `templates/install` (before `main()`): resolve target git-vendored through git, fetch, run its `templates/install` with the same argv; README/docs/adoption.md repair text; minor `VERSION` bump; acceptance test with a broken installer proper. |
+| gv-deff.2 | `all` (and `git-vendored` by name) updates and registers an installed-but-unregistered git-vendored; no workflows added; tests. Blocked by gv-deff.1. |
+| gv-deff.3 | `real-install` git-cicd job + `ci/real-install.sh` + `tests/bats/ci-real-install.bats` (sentinel), config tests, generated workflows, README/AGENTS.md. Blocked by gv-deff.1. |
+| gv-deff.4 | `git-semver label` 0.0.32 and 0.0.33 `defect --fixed-in 0.0.34`, commit `git-deps.labels.json`, README line. |
+
+## Refinement decisions
+
+- Handover placement: in `templates/install` (`.vendored/install`), run from the `__main__` block before `main()`, argparse, migrations and `load_config`, not a separate entry point (gv-deff.1). Reason: consumer jobs already call `.vendored/install all --pr`, so "run the same job" works with no change to any consumer's job; no new shipped script, so install.sh, manifests and the coverage list stay as they are.
+- Handover isolation: the handover has its own stdlib-only tag listing, version pick, shallow clone and auth env (including the `http.<url>.extraHeader` reset and the `GIT_CONFIG_PARAMETERS` drop) and calls nothing in the installer proper (gv-deff.1). Reason: a defect in version resolution, fetching, manifests or PRs must not be able to stop it.
+- Handover triggers only for `all`, `git-vendored` by name, or git-vendored's repo spec; skipped with `--list`, `--post-install-only`, another single vendor, or when `GIT_VENDORED_HANDOVER` is set (loop guard) (gv-deff.1). Reason: the doc names "all, or git-vendored by name".
+- Handover target version: the requested `--version` (default latest); the repo comes from git-vendored's registry, else `mangimangi/git-vendored`; no fetch happens when installed == target (gv-deff.1). Reason: same semantics as the update path; no extra network call.
+- If the handover cannot list or fetch, it fails with `::error::` naming the bootstrap repair and does not fall back to the installed code (gv-deff.1). Reason: the result must not depend on the installed installer.
+- Minor bump (0.0.34 -> 0.1.0) made once in gv-deff.1; other issues bump only if `VERSION` is not already above origin/main. Release notes go in the PR title/description, since the repository keeps no CHANGELOG.md (gv-deff.1, .2, .3, .4). Reason: one unit, one minor step.
+- Acceptance test interpretation: the "installed `.vendored/install` that fails at once on any vendor read" is the candidate with its installer-proper vendor reads (`ls_remote`, `list_tags`, `fetch_vendor`, `resolve_version`) replaced by failing functions, with the handover left as it is (gv-deff.1). Reason: the handover is part of that file, so replacing the whole file would leave nothing to run the update.
+- Unregistered git-vendored: counted as installed when `.vendored/install` or `.vendored/manifests/git-vendored.version` exists. It is registered with the canonical registry (the one in this repo's `.vendored/manifests/git-vendored.registry`), plus `.vendored/configs/git-vendored.json` `{}` when missing. It goes first in `all`, and the by-name `git-vendored` path also works (gv-deff.2). Reason: `load_config` needs both files, and `.vendored/check` needs the protected list.
+- gv-deff.2 is blocked by gv-deff.1. Reason: both edit `main()` in `templates/install`, and the handover defines how git-vendored by name is treated.
+- CI job: key `real-install`, open on `**`, paths the same as `test`, `manual: false`, `secrets: ["CICD_WRITE_TOKEN"]`, step `ci/real-install.sh` (gv-deff.3). Reason: the repository already sets this secret, and it is the one update-vendored gives `.vendored/install` as GH_TOKEN, so the token run reproduces that auth.
+- CI scratch: a `git init` repository under a mktemp dir inside the checkout, with the checkout's local `http.*.extraheader` entries copied in (values never printed) (gv-deff.3). Reason: `.vendored/check` needs a git history, and a nested repository would not otherwise carry the checkout's header the way a consumer checkout does.
+- CI pins: install git-semver v0.1.2, then update it to v0.2.0 with `.vendored/install git-semver --version 0.2.0` (gv-deff.3). Reason: both are released tags (checked 2026-11-28). The network handover for `all` would fetch the released git-vendored, not the candidate, so the handover is covered by gv-deff.1's unit tests.
+- gv-deff.3 is blocked by gv-deff.1. Reason: the job exercises the update path that gv-deff.1 changes.
+- No test for `git-deps.labels.json` (gv-deff.4). Reason: it is generated data written by the vendored git-semver and checked with `git-semver labels`; hand edits are forbidden.
