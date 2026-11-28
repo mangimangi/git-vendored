@@ -4098,7 +4098,7 @@ class TestVendorArgument:
         add.assert_not_called()
         args, kwargs = update.call_args
         assert args == ("git-cicd", NEW_CICD_VENDOR, "0.0.4", True)
-        assert kwargs == {"deps_mode": "install"}
+        assert kwargs == {"deps_mode": "install", "allow_labelled": False}
 
     def test_owner_repo_registered_under_other_name_updates(self, make_config):
         make_config({"vendors": {"cicd": NEW_CICD_VENDOR}})

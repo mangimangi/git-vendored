@@ -165,27 +165,40 @@ class TestAnswers:
         assert len(stub.calls()) == 1
         assert "passed over" not in capsys.readouterr().out
 
-    def test_finding_by_name_fails_with_labels(self, vendor_repo, adopter,
-                                               git_deps_stub, capsys):
+    def test_finding_by_name_is_refused_with_labels(self, vendor_repo, adopter,
+                                                   git_deps_stub, capsys):
         repo, shas = make_tool(vendor_repo)
         git_deps_stub({"1.1.0": finding("1.1.0", shas["1.1.0"],
-                                        ("defect", "bad", "1.2.0"), "odd")})
-        with pytest.raises(SystemExit) as exc:
+                                        ("defect", "bad", "1.2.0"))})
+        with pytest.raises(inst.LabelledVersionRefused) as exc:
             inst.resolve_version("tool", repo.url, "1.1.0", "")
-        assert exc.value.code == 1
+        assert (exc.value.vendor_name, exc.value.version) == ("tool", "1.1.0")
         out = capsys.readouterr().out
-        assert "Version 1.1.0 of tool is ruled out by a label" in out
+        assert "::error::tool 1.1.0 is ruled out by a label" in out
         assert "  defect: bad (fixed in 1.2.0)" in out
+        assert "--version 1.1.0 --allow-labelled" in out
 
     def test_finding_for_latest_every_version_ruled_out(
             self, vendor_repo, adopter, git_deps_stub, capsys):
         repo, _ = make_tool(vendor_repo)
         git_deps_stub({"latest": finding(None, None, ("eol", "", None))})
-        with pytest.raises(SystemExit):
-            inst.resolve_version("tool", repo.url, "latest", "")
-        out = capsys.readouterr().out
-        assert "Every version of tool is ruled out by a label" in out
-        assert "  eol: (no reason given)" in out
+        for allow in (False, True):
+            with pytest.raises(inst.LabelledVersionRefused) as exc:
+                inst.resolve_version("tool", repo.url, "latest", "",
+                                     allow_labelled=allow)
+            assert exc.value.version == "latest"
+            out = capsys.readouterr().out
+            assert "Every version of tool is ruled out by a label" in out
+            assert "  eol: (no reason given)" in out
+            assert ("does not apply to latest" in out) == allow
+
+    def test_finding_allowed_without_fields_is_refused(
+            self, vendor_repo, adopter, git_deps_stub):
+        repo, _ = make_tool(vendor_repo)
+        git_deps_stub({"*": finding(None, None, ("defect", "x", None))})
+        with pytest.raises(inst.LabelledVersionRefused):
+            inst.resolve_version("tool", repo.url, "1.1.0", "",
+                                 allow_labelled=True)
 
     @pytest.mark.parametrize("status", ["unknown", "error"])
     def test_unknown_and_error_fail_and_install_nothing(
@@ -416,3 +429,188 @@ class TestRealGitDeps:
         assert exc.value.code == 1
         assert "::error::git-deps could not resolve version 9.9.9" in \
             capsys.readouterr().out
+
+
+# ── a labelled version is refused unless named with --allow-labelled ──────
+
+class TestLabelled:
+    def _labelled_tool(self, vendor_repo, git_deps_stub, name="tool"):
+        repo, shas = make_tool(vendor_repo, name)
+        stub = git_deps_stub({
+            "latest": ok("1.0.0", shas["1.0.0"]),
+            "1.0.0": ok("1.0.0", shas["1.0.0"]),
+            "1.1.0": finding("1.1.0", shas["1.1.0"],
+                             ("defect", "no install works", "1.2.0")),
+        })
+        return repo, shas, stub
+
+    def test_named_version_refused_and_tree_unchanged(
+            self, vendor_repo, adopter, git_deps_stub, monkeypatch, capsys):
+        repo, _, _ = self._labelled_tool(vendor_repo, git_deps_stub)
+        before = porcelain(adopter)
+        with pytest.raises(SystemExit) as exc:
+            _main(monkeypatch, repo.url, "--version", "1.1.0")
+        assert exc.value.code == 1
+        out = capsys.readouterr().out
+        assert "no install works (fixed in 1.2.0)" in out
+        assert "--allow-labelled" in out
+        assert porcelain(adopter) == before
+
+    def test_env_version_is_a_named_version(self, vendor_repo, adopter,
+                                            git_deps_stub, monkeypatch, capsys):
+        repo, _, _ = self._labelled_tool(vendor_repo, git_deps_stub)
+        monkeypatch.setenv("VENDORED_VERSION", "1.1.0")
+        with pytest.raises(SystemExit) as exc:
+            _main(monkeypatch, repo.url)
+        assert exc.value.code == 1
+        assert "ruled out by a label" in capsys.readouterr().out
+
+    def test_update_refused_by_name(self, vendor_repo, adopter, git_deps_stub,
+                                    monkeypatch, capsys):
+        repo, _, _ = self._labelled_tool(vendor_repo, git_deps_stub)
+        _main(monkeypatch, repo.url)
+        before = porcelain(adopter)
+        with pytest.raises(SystemExit) as exc:
+            _main(monkeypatch, "tool", "--version", "1.1.0")
+        assert exc.value.code == 1
+        assert porcelain(adopter) == before
+        version = adopter / ".vendored" / "manifests" / "tool.version"
+        assert version.read_text() == "1.0.0\n"
+
+    def test_allow_labelled_installs_and_warns(self, vendor_repo, adopter,
+                                               git_deps_stub, monkeypatch,
+                                               capsys):
+        repo, shas, _ = self._labelled_tool(vendor_repo, git_deps_stub)
+        _main(monkeypatch, repo.url, "--version", "1.1.0", "--allow-labelled")
+        manifests = adopter / ".vendored" / "manifests"
+        assert (manifests / "tool.version").read_text() == "1.1.0\n"
+        assert (manifests / "tool.commit").read_text() == shas["1.1.0"] + "\n"
+        out = capsys.readouterr().out
+        assert (f"::warning::{repo.url} 1.1.0 is ruled out by a label; "
+                "installing it because --allow-labelled was given:") in out
+        assert ("::warning::  defect: no install works (fixed in 1.2.0)"
+                in out)
+
+    def test_latest_never_installs_a_labelled_version(
+            self, vendor_repo, adopter, git_deps_stub, monkeypatch, capsys):
+        repo, _ = make_tool(vendor_repo)
+        git_deps_stub({"latest": finding(None, None,
+                                         ("defect", "all bad", None))})
+        before = porcelain(adopter)
+        for extra in ([], ["--allow-labelled"]):
+            with pytest.raises(SystemExit) as exc:
+                _main(monkeypatch, repo.url, *extra)
+            assert exc.value.code == 1
+            assert "Every version of" in capsys.readouterr().out
+        assert porcelain(adopter) == before
+
+    def _two_vendors(self, vendor_repo, adopter, git_deps_stub, monkeypatch):
+        """tool and other installed at 1.0.0; 1.1.0 of tool is labelled."""
+        tool, tool_shas = make_tool(vendor_repo, "tool")
+        other, other_shas = make_tool(vendor_repo, "other")
+        stub = git_deps_stub({})
+        stub.set({f"git:{tool.url} 1.0.0": ok("1.0.0", tool_shas["1.0.0"]),
+                  f"git:{other.url} 1.0.0": ok("1.0.0", other_shas["1.0.0"])})
+        _main(monkeypatch, tool.url, "--version", "1.0.0")
+        _main(monkeypatch, other.url, "--version", "1.0.0")
+        stub.set({
+            f"git:{tool.url} 1.1.0": finding("1.1.0", tool_shas["1.1.0"],
+                                             ("defect", "tool bad", "1.2.0")),
+            f"git:{other.url} 1.1.0": ok("1.1.0", other_shas["1.1.0"]),
+        })
+        return tool, other
+
+    def test_all_continues_past_a_refusal(self, vendor_repo, adopter,
+                                          git_deps_stub, monkeypatch, capsys):
+        self._two_vendors(vendor_repo, adopter, git_deps_stub, monkeypatch)
+        capsys.readouterr()
+        prs = []
+        monkeypatch.setattr(inst, "create_pull_request", prs.append)
+        with pytest.raises(SystemExit) as exc:
+            _main(monkeypatch, "all", "--version", "1.1.0")
+        assert exc.value.code == 1
+        manifests = adopter / ".vendored" / "manifests"
+        assert (manifests / "other.version").read_text() == "1.1.0\n"
+        assert (manifests / "tool.version").read_text() == "1.0.0\n"
+        out = capsys.readouterr().out
+        assert ("::error::tool 1.1.0 was refused: a label rules it out "
+                "(see above); it was not installed") in out
+        assert "vendor=other" in out and "changed=true" in out
+        assert prs == []
+
+    def test_all_with_pr_opens_it_for_the_updated(self, vendor_repo, adopter,
+                                                  git_deps_stub, monkeypatch,
+                                                  capsys):
+        self._two_vendors(vendor_repo, adopter, git_deps_stub, monkeypatch)
+        prs = []
+        monkeypatch.setattr(inst, "create_pull_request", prs.append)
+        with pytest.raises(SystemExit) as exc:
+            _main(monkeypatch, "all", "--version", "1.1.0", "--pr")
+        assert exc.value.code == 1
+        (results,) = prs
+        assert [r["vendor"] for r in results] == ["other"]
+        assert "tool 1.1.0 was refused" in capsys.readouterr().out
+
+    def test_all_every_vendor_refused(self, vendor_repo, adopter,
+                                      git_deps_stub, monkeypatch, capsys):
+        tool, other = self._two_vendors(vendor_repo, adopter, git_deps_stub,
+                                        monkeypatch)
+        git_deps_stub({"*": finding(None, None, ("defect", "x", None))})
+        prs = []
+        monkeypatch.setattr(inst, "create_pull_request", prs.append)
+        with pytest.raises(SystemExit) as exc:
+            _main(monkeypatch, "all", "--pr")
+        assert exc.value.code == 1
+        out = capsys.readouterr().out
+        assert "tool latest was refused" in out
+        assert "other latest was refused" in out
+        assert prs == [] and "results=" not in out
+
+    def test_without_git_deps_a_labelled_version_installs_as_today(
+            self, vendor_repo, adopter, no_git_deps, monkeypatch, capsys):
+        repo, shas = make_tool(vendor_repo)
+        repo.write("git-deps.labels.json", labels_file(**{"v1.1.0": [
+            ("defect", "bad", "1.2.0", shas["1.1.0"])]}))
+        repo.commit("labels")
+        _main(monkeypatch, repo.url, "--version", "1.1.0", "--allow-labelled")
+        version = adopter / ".vendored" / "manifests" / "tool.version"
+        assert version.read_text() == "1.1.0\n"
+        out = capsys.readouterr().out
+        assert "labels were not consulted" in out
+        assert "ruled out" not in out
+
+    def test_dep_auto_installed_at_latest_follows_the_rule(
+            self, vendor_repo, adopter, git_deps_stub, monkeypatch, capsys):
+        dep, _ = make_tool(vendor_repo, "dep")
+        repo, _ = make_tool(vendor_repo, versions=("1.0.0",))
+        repo.write("deps.json", json.dumps({"dep": {"repo": dep.url}}))
+        repo.commit("deps")
+        sha = repo.tag("v2.0.0")
+        git_deps_stub({
+            f"git:{repo.url} latest": ok("2.0.0", sha),
+            f"git:{dep.url} latest": finding(None, None, ("eol", "old", None)),
+        })
+        with pytest.raises(SystemExit) as exc:
+            _main(monkeypatch, repo.url, "--deps", "install",
+                  "--allow-labelled")
+        assert exc.value.code == 1
+        assert f"Every version of {dep.url} is ruled out" in capsys.readouterr().out
+        assert not (adopter / ".vendored" / "manifests" / "tool.version").exists()
+
+    def test_real_git_deps_refuses_by_name(self, vendor_repo, adopter,
+                                           real_git_deps, monkeypatch, capsys):
+        repo, shas = make_tool(vendor_repo)
+        repo.write("git-deps.labels.json", labels_file(**{"v1.1.0": [
+            ("defect", "no install works", "1.2.0", shas["1.1.0"])]}))
+        repo.commit("labels")
+        monkeypatch.setenv("PATH", f"{real_git_deps.parent}{os.pathsep}"
+                                   f"{os.environ['PATH']}")
+        before = porcelain(adopter)
+        with pytest.raises(SystemExit):
+            _main(monkeypatch, repo.url, "--version", "1.1.0")
+        out = capsys.readouterr().out
+        assert "defect: no install works (fixed in 1.2.0)" in out
+        assert porcelain(adopter) == before
+        _main(monkeypatch, repo.url, "--version", "1.1.0", "--allow-labelled")
+        version = adopter / ".vendored" / "manifests" / "tool.version"
+        assert version.read_text() == "1.1.0\n"

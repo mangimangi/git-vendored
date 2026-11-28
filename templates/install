@@ -8,6 +8,7 @@ already registered, resolves the target version and skips if already current.
 Usage:
     python3 .vendored/install <url|owner/repo|vendor|all> [--version <version>]
                               [--force] [--pr] [--name <name>]
+                              [--allow-labelled]
 
     A vendor is named by a URL git can fetch (https://, ssh://,
     git@host:path, file://) or the owner/repo shorthand for github.com. It is
@@ -52,8 +53,10 @@ Environment:
 
 Versions: resolved through git-deps (`git-deps resolve --json`) when it is
 installed as the vendor git-deps (.vendored/pkg/git-deps/git-deps) or on
-PATH, so `latest` is the newest version no publisher's label rules out;
-without it, from the vendor's tags alone, with one warning a run that labels
+PATH, so `latest` is the newest version no publisher's label rules out,
+and a version named with --version that a label rules out is refused
+unless --allow-labelled is given (never for `latest`; `all` goes on with
+the other vendors and exits non-zero); without it, from the vendor's tags alone, with one warning a run that labels
 were not consulted.
 
 Handover: run as the installed .vendored/install for the normal update
@@ -649,23 +652,67 @@ def _resolved_from(answer):
     return Resolved(*fields)
 
 
-def _refuse_finding(vendor_name, repo, requested_version, answer, token):
-    """A label rules the answer out: name it and exit (installs nothing)."""
-    labels = answer_labels(answer)
+ALLOW_LABELLED_FLAG = "--allow-labelled"
+
+
+class LabelledVersionRefused(Exception):
+    """A label rules the version out: the vendor is not installed.
+
+    Raised before anything is fetched or written, so the `all` loop can go
+    on with the other vendors; a single-vendor run exits 1.
+    """
+
+    def __init__(self, vendor_name, version):
+        super().__init__(f"{vendor_name} {version}")
+        self.vendor_name = vendor_name
+        self.version = version
+
+
+def _labelled(vendor_name, repo, requested_version, answer, token,
+              allow_labelled):
+    """A `finding` answer: refuse it, or with --allow-labelled install it.
+
+    For a version asked for by name, prints the version and each label (as
+    git-deps gave it: name, reason, fixing version) and the flag that would
+    install it, then raises LabelledVersionRefused; with --allow-labelled it
+    prints the same labels as warnings and returns the version. For
+    `latest` (every version is ruled out) it always refuses: the flag does
+    not apply to `latest`.
+    """
+    labels = [_scrub(label_text(label), token)
+              for label in answer_labels(answer)]
     if requested_version in ("", "latest"):
         print(f"::error::Every version of {vendor_name} is ruled out by a "
-              f"label (git-deps, {repo})")
-    else:
-        print(f"::error::Version {requested_version} of {vendor_name} is "
-              f"ruled out by a label (git-deps, {repo})")
-    for label in labels:
-        print(f"  {_scrub(label_text(label), token)}")
-    print("Nothing was changed.")
-    sys.exit(1)
+              f"label (git-deps, {repo}); nothing was installed")
+        for line in labels:
+            print(f"  {line}")
+        if allow_labelled:
+            print(f"{ALLOW_LABELLED_FLAG} does not apply to latest: name a "
+                  "version with --version to install it anyway.")
+        raise LabelledVersionRefused(vendor_name, "latest")
+    resolved = _resolved_from(answer)
+    if allow_labelled and resolved is not None:
+        print(f"::warning::{vendor_name} {resolved.version} is ruled out by "
+              f"a label; installing it because {ALLOW_LABELLED_FLAG} was "
+              "given:")
+        for line in labels:
+            print(f"::warning::  {line}")
+        return resolved
+    print(f"::error::{vendor_name} {requested_version} is ruled out by a "
+          f"label (git-deps, {repo}):")
+    for line in labels:
+        print(f"  {line}")
+    print(f"To install it anyway, name it with --version {requested_version} "
+          f"{ALLOW_LABELLED_FLAG}. Nothing was changed.")
+    raise LabelledVersionRefused(vendor_name, requested_version)
 
 
-def resolve_with_git_deps(vendor_name, repo, requested_version, token, answer):
-    """Resolved from git-deps's answer; exits on anything but `ok`.
+def resolve_with_git_deps(vendor_name, repo, requested_version, token, answer,
+                          allow_labelled=False):
+    """Resolved from git-deps's answer; exits on `unknown` and `error`.
+
+    `finding` is refused (LabelledVersionRefused) unless the version was
+    named and --allow-labelled given (_labelled).
 
     `unknown` (the source or its labels could not be read) never falls back
     to resolving from tags alone: an answer that skipped the labels could
@@ -681,7 +728,8 @@ def resolve_with_git_deps(vendor_name, repo, requested_version, token, answer):
             return resolved
         error = error or "its answer has no version, tag or sha"
     elif status == "finding":
-        _refuse_finding(vendor_name, repo, requested_version, answer, token)
+        return _labelled(vendor_name, repo, requested_version, answer, token,
+                         allow_labelled)
     elif status == "unknown":
         print(f"::error::git-deps could not read {repo}, so {vendor_name} is "
               "not installed (labels must be read to resolve a version)")
@@ -694,7 +742,8 @@ def resolve_with_git_deps(vendor_name, repo, requested_version, token, answer):
     sys.exit(1)
 
 
-def resolve_version(vendor_name, repo, requested_version, token, prefix=""):
+def resolve_version(vendor_name, repo, requested_version, token, prefix="",
+                    allow_labelled=False):
     """Resolve the version, tag and commit to install for a vendor.
 
     The single place a requested version becomes a tag and a commit. When
@@ -702,6 +751,8 @@ def resolve_version(vendor_name, repo, requested_version, token, prefix=""):
     newest version no label rules out. Otherwise, and for a component's
     prefixed tags, the versions are the vendor's version tags as
     `git ls-remote --tags` lists them, and `latest` is the highest of them.
+    A version a label rules out raises LabelledVersionRefused, unless it was
+    named and `allow_labelled` is set (--allow-labelled).
     """
     if prefix:
         print(f"::warning::{vendor_name}: labels are not consulted for "
@@ -710,7 +761,7 @@ def resolve_version(vendor_name, repo, requested_version, token, prefix=""):
         answer, why = ask_git_deps(repo, requested_version, token)
         if answer is not None:
             return resolve_with_git_deps(vendor_name, repo, requested_version,
-                                         token, answer)
+                                         token, answer, allow_labelled)
         say_labels_not_consulted(why)
     tags = list_tags(repo, token)
     resolved, reason = pick_version(tags, requested_version, prefix)
@@ -1302,7 +1353,8 @@ def refresh_registry(vendor_name, old_registry, snapshot):
 # ── Core install logic ────────────────────────────────────────────────────
 
 def install_new_vendor(repo, version, token, name=None, deps_mode=None,
-                       installing_set=None, private=False):
+                       installing_set=None, private=False,
+                       allow_labelled=False):
     """First-time add: pre-validate, run install.sh, post-validate."""
     if not name:
         name = vendor_name_for(repo)
@@ -1315,7 +1367,8 @@ def install_new_vendor(repo, version, token, name=None, deps_mode=None,
     installing_set.append(repo)
 
     # Pre-validate: the version's tag, then that tag has an installer
-    resolved = resolve_version(repo, repo, version, token)
+    resolved = resolve_version(repo, repo, version, token,
+                               allow_labelled=allow_labelled)
     with fetch_vendor(repo, resolved.tag, token, resolved.commit) as checkout:
         check_install_sh(checkout, repo)
         return _add_from_checkout(repo, resolved, token, name, deps_mode,
@@ -1451,7 +1504,7 @@ def _add_from_checkout(repo, resolved, token, name, deps_mode,
 
 def install_existing_vendor(vendor_name, vendor_config, requested_version,
                             force=False, deps_mode=None, installing_set=None,
-                            post_install_only=False):
+                            post_install_only=False, allow_labelled=False):
     """Update path: resolve version, skip if current, run install.sh."""
     if installing_set is None:
         installing_set = []
@@ -1467,7 +1520,8 @@ def install_existing_vendor(vendor_name, vendor_config, requested_version,
     installing_set.append(repo)
 
     token = get_auth_token(vendor_config)
-    resolved = resolve_version(vendor_name, repo, requested_version, token)
+    resolved = resolve_version(vendor_name, repo, requested_version, token,
+                               allow_labelled=allow_labelled)
     target_version = resolved.version
     current_version = get_current_version(vendor_name, vendor_config)
 
@@ -2307,7 +2361,20 @@ def main():
         help="With --pr under CI and no CICD_WRITE_TOKEN, open the pull "
              "request with the workflow's own token anyway (it gets no checks)"
     )
+    parser.add_argument(
+        ALLOW_LABELLED_FLAG, action="store_true", dest="allow_labelled",
+        help="Install a version named with --version even though a git-deps "
+             "label (defect, eol) rules it out; never applies to latest"
+    )
     args = parser.parse_args()
+    try:
+        run(args, parser)
+    except LabelledVersionRefused:
+        sys.exit(1)
+
+
+def run(args, parser):
+    """main() once the arguments are parsed."""
 
     # Query commands: --list doesn't need a target
     if args.list_vendors:
@@ -2398,20 +2465,36 @@ def main():
             vendors = {GIT_VENDORED: gv_registry, **vendors}
             sorted_names = [GIT_VENDORED] + sorted_names
         results = []
+        refused = []
         for name in sorted_names:
             vcfg = vendors[name]
-            results.append(
-                install_existing_vendor(name, vcfg, args.version, args.force,
-                                        deps_mode=args.deps)
-            )
-        output_results(results)
+            try:
+                results.append(
+                    install_existing_vendor(
+                        name, vcfg, args.version, args.force,
+                        deps_mode=args.deps,
+                        allow_labelled=args.allow_labelled))
+            except LabelledVersionRefused as e:
+                refused.append(e)
+        if results:
+            output_results(results)
+        if refused:
+            # The vendors that updated still get their pull request; the
+            # run then fails, naming each vendor it refused.
+            if args.pr and results:
+                create_pull_request(results)
+            for e in refused:
+                print(f"::error::{e.vendor_name} {e.version} was refused: a "
+                      "label rules it out (see above); it was not installed")
+            sys.exit(1)
     elif _is_repo_spec(args.target) and registered_name:
         # Repo (URL or owner/repo) of a registered vendor — update path
         name = registered_name
         print(f"{args.target} is registered as vendor '{name}'; updating it")
         result = install_existing_vendor(
             name, vendors[name], args.version, args.force,
-            deps_mode=args.deps
+            deps_mode=args.deps,
+            allow_labelled=args.allow_labelled
         )
         output_result(result)
         results = [result]
@@ -2420,14 +2503,16 @@ def main():
         token = get_auth_token(private=args.private)
         result = install_new_vendor(args.target, args.version, token, args.name,
                                     deps_mode=args.deps,
-                                    private=args.private)
+                                    private=args.private,
+                                    allow_labelled=args.allow_labelled)
         output_result(result)
         results = [result]
     elif gv_registry:
         # git-vendored by name, installed but just registered — update path
         result = install_existing_vendor(
             GIT_VENDORED, gv_registry, args.version, args.force,
-            deps_mode=args.deps
+            deps_mode=args.deps,
+            allow_labelled=args.allow_labelled
         )
         output_result(result)
         results = [result]
@@ -2435,7 +2520,8 @@ def main():
         # Existing vendor by name — update path
         result = install_existing_vendor(
             args.target, vendors[args.target], args.version, args.force,
-            deps_mode=args.deps
+            deps_mode=args.deps,
+            allow_labelled=args.allow_labelled
         )
         output_result(result)
         results = [result]
@@ -2476,6 +2562,8 @@ _HV_REGISTRY_FILE = ".vendored/manifests/git-vendored.registry"
 _HV_CONFIG_FILE = ".vendored/configs/git-vendored.json"
 # Options of main() that take a value (the handover reads only --version).
 _HV_VALUE_OPTIONS = {"--version", "--name", "--deps"}
+# A flag with no value: a version a label rules out may be handed over to.
+_HV_ALLOW_LABELLED = "--allow-labelled"
 _HV_SKIP_OPTIONS = {"--list", "--post-install-only", "-h", "--help"}
 _HV_REPAIR = (
     "Repair with the bootstrap installer, from the repository's root:\n"
@@ -2485,15 +2573,17 @@ _HV_REPAIR = (
 
 
 def _hv_parse(argv):
-    """(target, version, force) from main()'s argv, or None to skip.
+    """(target, version, force, allow_labelled) from main()'s argv, or None.
 
     Mirrors main()'s arguments without argparse: the first positional is
     the target (else VENDORED_VENDOR), --version (else VENDORED_VERSION,
-    else latest). None for --list, --post-install-only, --help or no target.
+    else latest), --force and --allow-labelled. None (no handover) for
+    --list, --post-install-only, --help or no target.
     """
     target = None
     version = None
     force = False
+    allow_labelled = False
     i = 0
     while i < len(argv):
         arg = argv[i]
@@ -2502,6 +2592,8 @@ def _hv_parse(argv):
             return None
         if arg == "--force":
             force = True
+        elif arg == _HV_ALLOW_LABELLED:
+            allow_labelled = True
         elif name in _HV_VALUE_OPTIONS:
             if "=" in arg:
                 value = arg.split("=", 1)[1]
@@ -2521,7 +2613,7 @@ def _hv_parse(argv):
     version = version.strip() or "latest"
     if not target:
         return None
-    return target, version, force
+    return target, version, force, allow_labelled
 
 
 def _hv_url(repo):
@@ -2675,13 +2767,17 @@ def _hv_labels(answer, token):
     return lines
 
 
-def _hv_resolve(repo, url, requested, token):
+def _hv_resolve(repo, url, requested, token, allow_labelled=False):
     """(version, tag) to hand over to, or None when git-deps is absent.
 
-    Present: `ok` gives the version and tag; `finding`, `unknown` and
-    `error` exit through _hv_fail with git-deps's message, never falling
-    back to resolving from tags alone. Absent: prints, once a run, that
-    labels were not consulted, and returns None.
+    Present: `ok` gives the version and tag; `unknown` and `error` exit
+    through _hv_fail with git-deps's message, never falling back to
+    resolving from tags alone. `finding` (a label rules the version out) is
+    refused the same way, naming the labels and --allow-labelled, unless
+    the version was named and --allow-labelled given: then it is handed
+    over to with the labels as warnings. For `latest` (every version ruled
+    out) the flag does not apply. Absent: prints, once a run, that labels
+    were not consulted, and returns None.
     """
     global _LABELS_NOT_CONSULTED_SAID
     answer, why = _hv_ask(url, requested, token)
@@ -2698,9 +2794,22 @@ def _hv_resolve(repo, url, requested, token):
         return version, tag
     error = _hv_scrub(str(answer.get("error") or ""), token)
     if status == "finding":
-        what = ("find a version no label rules out of" if requested == "latest"
-                else f"install version {requested} (ruled out by a label) of")
-        _hv_fail(repo, what, "\n".join(_hv_labels(answer, token)))
+        labels = _hv_labels(answer, token)
+        if requested == "latest":
+            _hv_fail(repo, "find a version no label rules out of",
+                     "\n".join(labels))
+        if allow_labelled and isinstance(version, str) and version \
+                and isinstance(tag, str) and tag:
+            print(f"::warning::git-vendored {version} is ruled out by a "
+                  f"label; handing over to it because {_HV_ALLOW_LABELLED} "
+                  "was given:")
+            for line in labels:
+                print(f"::warning::{line}")
+            return version, tag
+        _hv_fail(repo, f"install version {requested} (ruled out by a label) of",
+                 "\n".join(labels + [
+                     f"To install it anyway, name it with --version "
+                     f"{requested} {_HV_ALLOW_LABELLED}. Nothing was changed."]))
     _hv_fail(repo, f"resolve version {requested} (git-deps: {status}) of",
              error)
 
@@ -2732,7 +2841,7 @@ def handover(argv=None):
     parsed = _hv_parse(argv)
     if parsed is None:
         return None
-    target, requested, force = parsed
+    target, requested, force, allow_labelled = parsed
     registry = _hv_registry()
     repo = str(registry.get("repo") or _HV_DEFAULT_REPO)
     url = _hv_url(repo)
@@ -2747,7 +2856,7 @@ def handover(argv=None):
     if requested != "latest" and bare == installed and not force:
         return None
     token = _hv_token(bool(registry.get("private")))
-    picked = _hv_resolve(repo, url, requested, token)
+    picked = _hv_resolve(repo, url, requested, token, allow_labelled)
     if picked is not None:
         version, tag = picked
     else:

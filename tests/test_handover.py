@@ -313,9 +313,12 @@ class TestPieces:
     def test_parse(self, monkeypatch):
         monkeypatch.delenv("VENDORED_VENDOR", raising=False)
         monkeypatch.delenv("VENDORED_VERSION", raising=False)
-        assert inst._hv_parse(["all", "--version"]) == ("all", "latest", False)
+        assert inst._hv_parse(["all", "--version"]) == \
+            ("all", "latest", False, False)
         assert inst._hv_parse(["--version", "1.2.3", "all", "x"]) == \
-            ("all", "1.2.3", False)
+            ("all", "1.2.3", False, False)
+        assert inst._hv_parse(["all", "--allow-labelled", "--version", "1.0.0"]) \
+            == ("all", "1.0.0", False, True)
         assert inst._hv_parse(["--list=x"]) is None
 
     def test_url(self):
@@ -608,3 +611,53 @@ class TestGitDeps:
         n = int(call["env"]["GIT_CONFIG_COUNT"])
         assert f"Authorization: Basic {basic}" in [
             call["env"][f"GIT_CONFIG_VALUE_{i}"] for i in range(n)]
+
+
+class TestGitDepsLabelled:
+    def _labelled(self, gv, git_deps_stub):
+        sha = gv.rev("v0.2.0^{}")
+        return git_deps_stub({"0.2.0": git_deps_answer(
+            "finding", "0.2.0", "v0.2.0", sha, exit_code=1, labels=[
+                {"name": "defect", "reason": "no install works",
+                 "fixed_in": "0.3.0"}])})
+
+    def test_refused_by_name_without_cloning(self, gv, adopter, git_deps_stub,
+                                             fresh_run, monkeypatch, capsys):
+        self._labelled(gv, git_deps_stub)
+        made = spy_mkdtemp(monkeypatch)
+        assert run_handover(["all", "--version", "0.2.0"]) == 1
+        out = capsys.readouterr().out
+        assert "install version 0.2.0 (ruled out by a label)" in out
+        assert "  defect: no install works (fixed in 0.3.0)" in out
+        assert "--version 0.2.0 --allow-labelled. Nothing was changed." in out
+        assert made == [] and log(adopter) is None
+
+    def test_allow_labelled_hands_over_and_forwards_the_flag(
+            self, gv, adopter, git_deps_stub, fresh_run, capsys):
+        self._labelled(gv, git_deps_stub)
+        argv = ["all", "--version", "0.2.0", "--allow-labelled"]
+        assert run_handover(argv) == 0
+        rec = log(adopter)
+        assert rec["handover"] == "0.2.0" and rec["argv"] == argv
+        out = capsys.readouterr().out
+        assert ("::warning::git-vendored 0.2.0 is ruled out by a label; "
+                "handing over to it because --allow-labelled was given:") in out
+        assert "::warning::  defect: no install works (fixed in 0.3.0)" in out
+
+    def test_allow_labelled_without_version_in_answer_refused(
+            self, gv, adopter, git_deps_stub, fresh_run, capsys):
+        git_deps_stub({"*": git_deps_answer("finding", labels=[])})
+        assert run_handover(["all", "--version", "0.2.0",
+                             "--allow-labelled"]) == 1
+        assert "ruled out by a label" in capsys.readouterr().out
+
+    def test_latest_all_ruled_out_fails_with_the_flag(self, gv, adopter,
+                                                      git_deps_stub, fresh_run,
+                                                      capsys):
+        git_deps_stub({"latest": git_deps_answer("finding", labels=[
+            {"name": "eol", "reason": "old"}])})
+        for argv in (["all"], ["all", "--allow-labelled"]):
+            assert run_handover(argv) == 1
+            out = capsys.readouterr().out
+            assert "cannot find a version no label rules out of" in out
+            assert log(adopter) is None
