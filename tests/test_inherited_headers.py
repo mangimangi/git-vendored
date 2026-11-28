@@ -187,3 +187,41 @@ def test_token_never_in_argv_or_config(vendor_repo, checkout, monkeypatch):
     config = (checkout / ".git" / "config").read_text()
     assert SENTINEL not in config and _basic(SENTINEL) not in config
     assert os.environ.get("GIT_CONFIG_COUNT") == "1"
+
+
+class TestHandover:
+    """The handover's own git calls send only its header (gv-deff.1)."""
+
+    def _installed(self, checkout, monkeypatch, repo):
+        manifests = checkout / ".vendored" / "manifests"
+        manifests.mkdir(parents=True)
+        (manifests / "git-vendored.registry").write_text(
+            '{"repo": "%s"}' % repo)
+        installed = checkout / ".vendored" / "install"
+        installed.write_text("# installed\n")
+        monkeypatch.setattr(inst, "__file__", str(installed))
+        monkeypatch.delenv(inst.HANDOVER_ENV, raising=False)
+
+    def test_one_header_and_no_token_in_output(self, server, checkout,
+                                               monkeypatch, capsys):
+        base, seen = server
+        self._installed(checkout, monkeypatch, f"{base}/o/git-vendored.git")
+        monkeypatch.setenv("GH_TOKEN", SENTINEL)
+        with pytest.raises(SystemExit) as exc_info:
+            inst.handover(["all"])
+        assert exc_info.value.code == 1
+        assert seen
+        for headers in seen:
+            assert headers == [f"Basic {_basic(SENTINEL)}"]
+        captured = capsys.readouterr()
+        text = captured.out + captured.err
+        assert "::error::git-vendored handover" in text
+        assert SENTINEL not in text and _basic(SENTINEL) not in text
+
+    def test_no_header_without_a_token(self, server, checkout, monkeypatch):
+        base, seen = server
+        self._installed(checkout, monkeypatch, f"{base}/o/git-vendored.git")
+        with pytest.raises(SystemExit):
+            inst.handover(["git-vendored"])
+        assert seen
+        assert all(headers == [] for headers in seen)

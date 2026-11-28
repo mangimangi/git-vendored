@@ -20,8 +20,9 @@ def _jobs():
 
 
 def test_job_set():
-    assert set(_jobs()) == {"test", "vendor-check", "version-check", "release",
-                            "update-vendored", "validate"}
+    assert set(_jobs()) == {"test", "real-install", "vendor-check",
+                            "version-check", "release", "update-vendored",
+                            "validate"}
 
 
 def test_every_step_is_an_executable_file():
@@ -32,6 +33,20 @@ def test_every_step_is_an_executable_file():
             path = ROOT / (step if isinstance(step, str) else step[0])
             assert path.is_file(), f"job {name}: {path} is missing"
             assert os.access(path, os.X_OK), f"job {name}: {path} is not executable"
+
+
+def test_real_install_job():
+    """A real install through git inside the CI checkout runs on every pull
+    request the unit tests run on, before anything is released (gv-deff.3)."""
+    jobs = _jobs()
+    job = jobs["real-install"]
+    assert job["name"] == "Real Install"
+    assert job["on"] == ["open"]
+    assert job["branches"] == ["**"]
+    assert job["paths"] == jobs["test"]["paths"]
+    assert job["manual"] is False
+    assert job["steps"] == ["ci/real-install.sh"]
+    assert "setup" not in job
 
 
 def test_version_check_job():
@@ -102,6 +117,7 @@ def test_declared_secrets():
     jobs = _jobs()
     assert jobs["update-vendored"]["secrets"] == ["CICD_WRITE_TOKEN", "VENDOR_PAT"]
     assert jobs["version-check"]["secrets"] == ["CICD_WRITE_TOKEN"]
+    assert jobs["real-install"]["secrets"] == ["CICD_WRITE_TOKEN"]
     for name in ("test", "vendor-check", "release", "validate"):
         assert "secrets" not in jobs[name], name
     for name, job in jobs.items():
