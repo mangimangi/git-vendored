@@ -452,9 +452,11 @@ class TestGitEnv:
     def test_token_only_in_git_config_env(self, capsys):
         env = inst._git_env("s3cret")
         assert env["GIT_TERMINAL_PROMPT"] == "0"
-        assert env["GIT_CONFIG_COUNT"] == "1"
+        assert env["GIT_CONFIG_COUNT"] == "2"
         assert env["GIT_CONFIG_KEY_0"] == "http.extraHeader"
-        value = env["GIT_CONFIG_VALUE_0"]
+        assert env["GIT_CONFIG_VALUE_0"] == ""
+        assert env["GIT_CONFIG_KEY_1"] == "http.extraHeader"
+        value = env["GIT_CONFIG_VALUE_1"]
         assert value.startswith("Authorization: Basic ")
         import base64
         decoded = base64.b64decode(value.split()[-1]).decode()
@@ -467,21 +469,31 @@ class TestGitEnv:
         monkeypatch.setenv("GIT_CONFIG_KEY_0", "a.b")
         monkeypatch.setenv("GIT_CONFIG_VALUE_0", "1")
         env = inst._git_env("tok")
-        assert env["GIT_CONFIG_COUNT"] == "3"
+        assert env["GIT_CONFIG_COUNT"] == "4"
         assert env["GIT_CONFIG_KEY_0"] == "a.b"
         assert env["GIT_CONFIG_KEY_2"] == "http.extraHeader"
+        assert env["GIT_CONFIG_VALUE_2"] == ""
+        assert env["GIT_CONFIG_KEY_3"] == "http.extraHeader"
 
     def test_bad_ambient_count_starts_at_zero(self, monkeypatch):
         monkeypatch.setenv("GIT_CONFIG_COUNT", "x")
         env = inst._git_env("tok")
-        assert env["GIT_CONFIG_COUNT"] == "1"
+        assert env["GIT_CONFIG_COUNT"] == "2"
         assert env["GIT_CONFIG_KEY_0"] == "http.extraHeader"
 
-    def test_no_token_no_header(self):
-        env = inst._git_env("")
-        assert "GIT_CONFIG_COUNT" not in env
-        assert "GIT_CONFIG_VALUE_0" not in env
+    def test_no_token_resets_inherited_headers(self):
+        env = inst._git_env("", "https://example.invalid/o/t")
+        key = "http.https://example.invalid/o/t.extraHeader"
+        assert env["GIT_CONFIG_COUNT"] == "1"
+        assert env["GIT_CONFIG_KEY_0"] == key
+        assert env["GIT_CONFIG_VALUE_0"] == ""
+        assert "GIT_CONFIG_VALUE_1" not in env
         assert env["GIT_TERMINAL_PROMPT"] == "0"
+
+    def test_drops_caller_git_config_parameters(self, monkeypatch):
+        monkeypatch.setenv("GIT_CONFIG_PARAMETERS",
+                           "'http.extraheader'='Authorization: x'")
+        assert "GIT_CONFIG_PARAMETERS" not in inst._git_env("tok")
 
     @patch("vendored_install.subprocess.run")
     def test_ls_remote_token_not_in_argv(self, mock_run):
@@ -492,7 +504,7 @@ class TestGitEnv:
                        "https://github.com/owner/tool.git"]
         assert not any("s3cret" in part for part in cmd)
         assert "Authorization: Basic" in \
-            mock_run.call_args[1]["env"]["GIT_CONFIG_VALUE_0"]
+            mock_run.call_args[1]["env"]["GIT_CONFIG_VALUE_1"]
 
     @patch("vendored_install.subprocess.run")
     def test_ls_remote_skips_unexpected_lines(self, mock_run):
@@ -3866,13 +3878,17 @@ class TestPullRequestWorkflowFiles:
             "https://github.com/o/r/pull/9"
         calls = self._calls(mock_run)
         assert not [c for c in calls if c[:2] == ["git", "reset"]]
-        push = [c for c in calls if "push" in c]
+        push = [c for c in mock_run.call_args_list if "push" in c[0][0]
+                and "get-url" not in c[0][0]]
         assert len(push) == 1
         header = inst._auth_header(PAT)
-        assert push[0][:5] == ["git", "-c", "http.https://github.com/.extraheader=",
-                               "-c", f"http.https://github.com/.extraheader={header}"]
-        assert push[0][5:] == ["push", "--force-with-lease", "-u", "origin",
-                               "chore/install-git-cicd-v0.0.4"]
+        assert push[0][0][0] == ["git", "push", "--force-with-lease", "-u",
+                                 "origin", "chore/install-git-cicd-v0.0.4"]
+        env = push[0][1]["env"]
+        key = "http.https://github.com/.extraHeader"
+        assert [(env[f"GIT_CONFIG_KEY_{i}"], env[f"GIT_CONFIG_VALUE_{i}"])
+                for i in range(int(env["GIT_CONFIG_COUNT"]))][-2:] == \
+            [(key, ""), (key, header)]
         assert "Workflow files not included" not in self._body(mock_run)
         out = capsys.readouterr()
         assert PAT not in out.out + out.err
@@ -4301,7 +4317,8 @@ class TestPullRequestWriteToken:
         assert inst.create_pull_request(results) == \
             "https://github.com/o/r/pull/5"
         calls = mock_run.call_args_list
-        push = [c[0][0] for c in calls if "push" in c[0][0]]
+        push = [c for c in calls if "push" in c[0][0]
+                and "get-url" not in c[0][0]]
         create = [c for c in calls if c[0][0][:3] == ["gh", "pr", "create"]]
         merge = [c for c in calls if c[0][0][:3] == ["gh", "pr", "merge"]]
         assert len(push) == 1 and len(create) == 1 and len(merge) == 1
@@ -4321,7 +4338,12 @@ class TestPullRequestWriteToken:
             monkeypatch.setenv(name, value)
         push, create, merge, out = self._run(mock_run, capsys)
         header = inst._auth_header(expected)
-        assert f"http.https://github.com/.extraheader={header}" in push
+        assert push[0][0] == ["git", "push", "--force-with-lease", "-u",
+                              "origin", "chore/install-git-cicd-v0.0.4"]
+        env = push[1]["env"]
+        last = int(env["GIT_CONFIG_COUNT"]) - 1
+        assert env[f"GIT_CONFIG_VALUE_{last}"] == header
+        assert env[f"GIT_CONFIG_VALUE_{last - 1}"] == ""
         assert create[1]["env"]["GH_TOKEN"] == expected
         assert merge[1]["env"]["GH_TOKEN"] == expected
         cmd = create[0][0]
@@ -4333,7 +4355,8 @@ class TestPullRequestWriteToken:
                                              capsys):
         monkeypatch.setenv("CICD_READ_TOKEN", "fake-read-token")
         push, create, merge, out = self._run(mock_run, capsys)
-        assert push[:2] == ["git", "push"]
+        assert push[0][0][:2] == ["git", "push"]
+        assert push[1]["env"] is None
         assert create[1]["env"]["GH_TOKEN"] == "workflow-token"
         assert merge[1]["env"]["GH_TOKEN"] == "workflow-token"
         assert "fake-read-token" not in out
