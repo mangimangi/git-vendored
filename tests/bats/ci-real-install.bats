@@ -4,7 +4,8 @@
 # reaches the network, nothing is installed). Checks the commands and pins,
 # the anonymous and token runs, the copied extraheader, cleanup of the
 # scratch, failures, that a sentinel token never reaches the output, and the
-# three git-deps cases (absent, present, override) with their failures.
+# five cases (absent, present, override, upgrade, first) with their
+# failures.
 
 load ci-helpers
 
@@ -41,7 +42,32 @@ case "$*" in
     "status --porcelain") [ -e .changed ] && echo " M changed" ;;
     "ls-remote https://github.com/mangimangi/git-vendored.git refs/heads/main")
         [ -n "${STUB_NO_HEAD:-}" ] || printf '%s\trefs/heads/main\n' "$HEAD_SHA" ;;
+    "ls-remote --tags --refs https://github.com/mangimangi/git-vendored.git")
+        [ -n "${STUB_NO_TAGS:-}" ] && exit 0
+        for v in 0.0.9 0.1.0 0.10.0-rc1 ${STUB_NEWEST:-0.2.0}; do
+            printf 'sha-tag-%s\trefs/tags/v%s\n' "$v" "$v"
+        done
+        printf 'x\trefs/heads/v9.9.9\n' ;;
+    "ls-remote --tags https://github.com/mangimangi/git-vendored.git refs/tags/v"*)
+        v="${4#refs/tags/v}"; v="${v%^\{\}}"
+        printf 'sha-tag-%s\trefs/tags/v%s\n' "$v" "$v"
+        printf 'sha-commit-%s\trefs/tags/v%s^{}\n' "$v" "$v" ;;
+    "clone -q --depth 1 --branch v"*)
+        [ -n "${STUB_CLONE_FAIL:-}" ] && exit 128
+        dest="${!#}"; version="${6#v}"
+        mkdir -p "$dest"
+        # The release's install.sh: installs git-vendored <version>.
+        cat > "$dest/install.sh" <<'REL'
+echo "release install.sh [$*] checkout=$VENDOR_CHECKOUT" >> "$STUB_LOG"
+mkdir -p .vendored/manifests
+echo "$1" > .vendored/manifests/git-vendored.version
+echo "# git-vendored $1" > .vendored/install
+REL
+        ;;
 esac
+if [ "$1" = "-C" ] && [ "$3 $4" = "rev-parse HEAD" ]; then
+    echo "$CHECKOUT_SHA"
+fi
 exit 0
 STUB
     # python3: .vendored/install and the candidate's templates/install act
@@ -73,6 +99,40 @@ case "$1" in
             "git-vendored  ")
                 mkdir -p .vendored/manifests
                 echo "${STUB_GV_INSTALLS:-0.1.0}" > .vendored/manifests/git-vendored.version
+                exit 0 ;;
+            "git-vendored --version "*)
+                # A release registering itself (GIT_VENDORED_HANDOVER set).
+                echo "register handover=${GIT_VENDORED_HANDOVER:-} version=$4" >> "$STUB_LOG"
+                [ -n "${STUB_NO_REGISTER:-}" ] && exit 0
+                echo '{"repo": "mangimangi/git-vendored"}' > .vendored/manifests/git-vendored.registry
+                exit 0 ;;
+            "all  ")
+                echo "all overrides=${GIT_DEPS_OVERRIDES:-}" >> "$STUB_LOG"
+                [ -n "${STUB_ALL_FAIL:-}" ] && exit 4
+                m=.vendored/manifests/git-vendored
+                if [ -n "${GIT_DEPS_OVERRIDES:-}" ]; then
+                    # The released installer hands over to the commit under
+                    # test, which installs itself.
+                    sha="${GIT_DEPS_OVERRIDES##*=}"
+                    echo "::warning::git-vendored: handing over to override $sha ($sha), not a release; labels not consulted"
+                    echo "${STUB_UPGRADE_RECORDS:-$sha}" > "$m.version"
+                    echo "$sha" > "$m.commit"
+                    [ -n "${STUB_OLD_INSTALLER:-}" ] || cp "$CHECKOUT_DIR/templates/install" .vendored/install
+                    echo "results=[{\"vendor\": \"git-vendored\", \"new_version\": \"${STUB_REPORTED:-$sha}\", \"changed\": true}]"
+                    echo "changed_count=1"
+                    exit 0
+                fi
+                newest="${STUB_NEWEST:-0.2.0}"
+                if [ "$newest" = 0.2.0 ] && [ -z "${STUB_FIXED:-}" ]; then
+                    # 0.2.0's defect: the old installer re-executed.
+                    echo "Coordinator updated on disk, re-executing with new version..."
+                    printf 'vendor=git-semver\nnew_version=0.5.0\nvendor=git-vendored\nold_version=unknown\nnew_version=%s\nchanged=true\n' \
+                        "$(cat "$m.version")"
+                    exit 0
+                fi
+                echo "$newest" > "$m.version"
+                echo "sha-commit-$newest" > "$m.commit"
+                echo "results=[{\"vendor\": \"git-semver\", \"new_version\": \"0.5.0\"}, {\"vendor\": \"git-vendored\", \"new_version\": \"${STUB_FIRST_REPORTED:-$newest}\", \"changed\": true}]"
                 exit 0 ;;
         esac
         [ -z "${STUB_NO_NOTE:-}" ] && echo "::warning::git-deps not found (x): labels were not consulted; resolving versions from tags alone"
@@ -107,6 +167,10 @@ exit 0
 STUB
     chmod +x "$BIN/git" "$BIN/python3"
     export HEAD_SHA="0123456789abcdef0123456789abcdef01234567"
+    export CHECKOUT_SHA="fedcba9876543210fedcba9876543210fedcba98"
+    export CHECKOUT_DIR="$WORK"
+    mkdir -p "$WORK/templates"
+    echo "# the installer under test" > "$WORK/templates/install"
 }
 
 run_step() { run env PATH="$BIN" "$@" bash "$ROOT/ci/real-install.sh"; }
@@ -126,10 +190,10 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "python3 [.vendored/check] [--base] [install-commit-sha]"
     logged "check branch=chore/install-git-semver head=chore/install-git-semver"
     logged "git init -q ."
-    [ "$(count 'python3 [.vendored/install]')" -eq 6 ]
+    [ "$(count 'python3 [.vendored/install]')" -eq 12 ]
     ! logged "gh_token=$SENTINEL"
-    [ "$(count 'gh_token=<unset> others=')" -eq 10 ]
-    [ "$(count 'commit -q -m')" -eq 7 ]
+    [ "$(count 'gh_token=<unset> others=')" -eq 20 ]
+    [ "$(count 'commit -q -m')" -eq 11 ]
     [ "$(count 'install.sh [7.8.9]')" -eq 3 ]
     no_scratch_left
 }
@@ -143,8 +207,8 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     [[ "$output" != *"anonymous run only"* ]]
     [[ "$output" != *"$SENTINEL"* ]]
     [[ "$output" != *outer* ]]
-    [ "$(count 'gh_token=<unset> others=')" -eq 10 ]
-    [ "$(count "gh_token=$SENTINEL others=")" -eq 10 ]
+    [ "$(count 'gh_token=<unset> others=')" -eq 20 ]
+    [ "$(count "gh_token=$SENTINEL others=")" -eq 20 ]
     ! logged "others=outer"
     [ "$(count 'install.sh [7.8.9]')" -eq 6 ]
     no_scratch_left
@@ -161,7 +225,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     run_step CICD_WRITE_TOKEN="$SENTINEL"
     [ "$status" -eq 0 ]
     logged "git -C $WORK get-regexp"
-    [ "$(wc -l < "$STUB_GIT_CONFIG")" -eq 6 ]
+    [ "$(wc -l < "$STUB_GIT_CONFIG")" -eq 10 ]
     while IFS=$'\t' read -r dir key value; do
         [[ "$dir" == "$WORK/.real-install."* ]]
         [ "$key" = "http.https://github.com/.extraheader" ]
@@ -182,7 +246,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     run_step STUB_FAIL_VERSION=0.1.2 CICD_WRITE_TOKEN="$SENTINEL"
     [ "$status" -eq 1 ]
     [[ "$output" == *"::error::real-install: install of mangimangi/git-semver 0.1.2 failed"* ]]
-    [[ "$output" == *"::error::real-install: anonymous run, git-deps absent, failed (exit 1)"* ]]
+    [[ "$output" == *"::error::real-install: anonymous run, case absent, failed (exit 1)"* ]]
     ! logged "[git-semver] [--version] [0.2.0]"
     [ "$(count 'install.sh [7.8.9]')" -eq 1 ]
     [[ "$output" != *"$SENTINEL"* ]]
@@ -192,7 +256,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
 @test "a failing update fails the step" {
     run_step STUB_FAIL_VERSION=0.2.0
     [ "$status" -eq 1 ]
-    [[ "$output" == *"anonymous run, git-deps absent, failed"* ]]
+    [[ "$output" == *"anonymous run, case absent, failed"* ]]
     ! logged "[.vendored/check]"
     no_scratch_left
 }
@@ -220,7 +284,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
 @test "a failing .vendored/check fails the step" {
     run_step STUB_CHECK_STATUS=1
     [ "$status" -eq 1 ]
-    [[ "$output" == *"anonymous run, git-deps absent, failed (exit 1)"* ]]
+    [[ "$output" == *"anonymous run, case absent, failed (exit 1)"* ]]
     no_scratch_left
 }
 
@@ -245,13 +309,13 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "git-deps resolve --source git:https://github.com/mangimangi/git-vendored.git --json"
     [[ "$output" == *"git-vendored 0.0.33 refused, nothing changed"* ]]
     [[ "$output" == *"latest git-vendored is 0.1.0, past the labelled history"* ]]
-    [[ "$output" == *"anonymous run, git-deps present, passed"* ]]
+    [[ "$output" == *"anonymous run, case present, passed"* ]]
 }
 
 @test "present: a failing git-deps install fails the step" {
     run_step STUB_GD_FAIL=1
     [ "$status" -eq 1 ]
-    [[ "$output" == *"git-deps present, failed (exit 6)"* ]]
+    [[ "$output" == *"case present, failed (exit 6)"* ]]
     no_scratch_left
 }
 
@@ -287,7 +351,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "python3 [$WORK/templates/install] [git-vendored] cwd="
     logged "overrides=https://github.com/mangimangi/git-vendored.git=$HEAD_SHA"
     [[ "$output" == *"git-vendored installed at override $HEAD_SHA"* ]]
-    [[ "$output" == *"anonymous run, git-deps override, passed"* ]]
+    [[ "$output" == *"anonymous run, case override, passed"* ]]
     # The override is never set for the other cases' installs.
     ! grep -F "[.vendored/install]" "$STUB_LOG" | grep -qF "overrides=" || false
 }
@@ -309,4 +373,100 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     [ "$status" -eq 1 ]
     [[ "$output" == *"cannot read the head of"* ]]
     no_scratch_left
+}
+
+# ── from an installed release (gv-27ec) ───────────────────────────────────
+
+@test "upgrade: the newest release, registered, hands over to the commit under test" {
+    run_step
+    [ "$status" -eq 0 ]
+    logged "git clone -q --depth 1 --branch v0.2.0 -c advice.detachedHead=false https://github.com/mangimangi/git-vendored.git .git/gv-release"
+    logged "release install.sh [0.2.0] checkout=$WORK/.real-install."
+    logged "register handover=0.2.0 version=0.2.0"
+    logged "git -C $WORK rev-parse HEAD"
+    logged "all overrides=https://github.com/mangimangi/git-vendored.git=$CHECKOUT_SHA"
+    [[ "$output" == *"all from registered git-vendored 0.2.0 ended at $CHECKOUT_SHA"* ]]
+    [[ "$output" == *"anonymous run, case upgrade, passed"* ]]
+    # The override is set for that one run only.
+    [ "$(grep -c "^all overrides=https" "$STUB_LOG")" -eq 1 ]
+    [ "$(grep -cx "all overrides=" "$STUB_LOG")" -eq 1 ]
+}
+
+@test "upgrade: the newest release is the highest v<X.Y.Z> tag" {
+    run_step STUB_NEWEST=0.12.3
+    [ "$status" -eq 0 ]
+    logged "release install.sh [0.12.3]"
+    logged "register handover=0.12.3 version=0.12.3"
+}
+
+@test "upgrade: no release tags fails the step" {
+    run_step STUB_NO_TAGS=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"cannot read the releases of https://github.com/mangimangi/git-vendored.git"* ]]
+    no_scratch_left
+}
+
+@test "upgrade: a failing clone of the release fails the step" {
+    run_step STUB_CLONE_FAIL=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"cannot clone git-vendored v0.2.0"* ]]
+}
+
+@test "upgrade: a release that does not register itself fails the step" {
+    run_step STUB_NO_REGISTER=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"git-vendored 0.2.0 did not register itself"* ]]
+}
+
+@test "upgrade: a failing all fails the step" {
+    run_step STUB_ALL_FAIL=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"all from git-vendored 0.2.0 to $CHECKOUT_SHA failed"* ]]
+}
+
+@test "upgrade: git-vendored left at another version fails the step" {
+    run_step STUB_UPGRADE_RECORDS=0.2.0
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"git-vendored is at '0.2.0', expected $CHECKOUT_SHA"* ]]
+}
+
+@test "upgrade: a reported version other than the manifest's fails the step" {
+    run_step STUB_REPORTED=0.1.0
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"git-vendored was reported at '0.1.0', its manifest says $CHECKOUT_SHA"* ]]
+}
+
+@test "upgrade: an installer other than the one under test fails the step" {
+    run_step STUB_OLD_INSTALLER=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *".vendored/install is not the installer under test"* ]]
+}
+
+@test "first: while 0.2.0 is the newest, the known result is asserted and said" {
+    run_step
+    [ "$status" -eq 0 ]
+    logged "release install.sh [0.1.0]"
+    logged "register handover=0.1.0 version=0.1.0"
+    [[ "$output" == *"known result: the newest release, 0.2.0, leaves a registered 0.1.0 at 0.1.0 (gv-27ec"* ]]
+    [[ "$output" == *"anonymous run, case first, passed"* ]]
+}
+
+@test "first: 0.2.0 newest but git-vendored updated is not the known result" {
+    run_step STUB_FIXED=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"expected in the output: Coordinator updated on disk, re-executing"* ]]
+}
+
+@test "first: a fixed newest release must be reached" {
+    run_step STUB_NEWEST=0.2.1
+    [ "$status" -eq 0 ]
+    logged "ls-remote --tags https://github.com/mangimangi/git-vendored.git refs/tags/v0.2.1^{} refs/tags/v0.2.1"
+    [[ "$output" == *"all from registered git-vendored 0.1.0 ended at 0.2.1"* ]]
+    [[ "$output" != *"known result"* ]]
+}
+
+@test "first: a fixed newest release reported at another version fails the step" {
+    run_step STUB_NEWEST=0.2.1 STUB_FIRST_REPORTED=0.1.0
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"git-vendored was reported at '0.1.0', its manifest says 0.2.1"* ]]
 }
