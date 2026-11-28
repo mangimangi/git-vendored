@@ -1,0 +1,77 @@
+{
+  "format": 1,
+  "updated": "2026-11-28",
+  "source": "python.org's published schedule: https://devguide.python.org/versions/ (Status of Python versions; its data is release_management/python-releases.toml in https://github.com/python/peps) and each line's release-schedule PEP: PEP 494 (3.6), PEP 537 (3.7), PEP 569 (3.8), PEP 596 (3.9), PEP 619 (3.10), PEP 664 (3.11), PEP 693 (3.12), PEP 719 (3.13), PEP 745 (3.14), PEP 790 (3.15). A line past end of life uses the date its PEP states it reached end of life (the day of its final security release); where the schedule gives only a month (the lines not yet past end of life), the last day of that month is used.",
+  "versions": {
+    "3.6": [
+      {
+        "name": "eol",
+        "from": "2021-12-23",
+        "reason": "end of life of Python 3.6 (PEP 494); the PEP states it reached end of life on 2021-12-23, with 3.6.15 the final security release"
+      }
+    ],
+    "3.7": [
+      {
+        "name": "eol",
+        "from": "2023-06-27",
+        "reason": "end of life of Python 3.7 (PEP 537); the PEP states it reached end of life on 2023-06-27, with 3.7.17 the final security release"
+      }
+    ],
+    "3.8": [
+      {
+        "name": "eol",
+        "from": "2024-10-07",
+        "reason": "end of life of Python 3.8 (PEP 569); the PEP states it reached end of life on 2024-10-07, with 3.8.20 the final security release"
+      }
+    ],
+    "3.9": [
+      {
+        "name": "eol",
+        "from": "2025-10-31",
+        "reason": "end of life of Python 3.9 (PEP 596); the PEP states it reached end of life on 2025-10-31, with 3.9.25 the final security release"
+      }
+    ],
+    "3.10": [
+      {
+        "name": "eol",
+        "from": "2026-10-01",
+        "reason": "end of life of Python 3.10 (PEP 619); the PEP states it reached end of life on 2026-10-01, with 3.10.22 the final security release"
+      }
+    ],
+    "3.11": [
+      {
+        "name": "eol",
+        "from": "2027-10-31",
+        "reason": "end of life of Python 3.11 (PEP 664); the schedule gives 2027-10, the last day of that month is used"
+      }
+    ],
+    "3.12": [
+      {
+        "name": "eol",
+        "from": "2028-10-31",
+        "reason": "end of life of Python 3.12 (PEP 693); the schedule gives 2028-10, the last day of that month is used"
+      }
+    ],
+    "3.13": [
+      {
+        "name": "eol",
+        "from": "2029-10-31",
+        "reason": "end of life of Python 3.13 (PEP 719); the schedule gives 2029-10, the last day of that month is used"
+      }
+    ],
+    "3.14": [
+      {
+        "name": "eol",
+        "from": "2030-10-31",
+        "reason": "end of life of Python 3.14 (PEP 745); the schedule gives 2030-10, the last day of that month is used"
+      }
+    ],
+    "3.15": [
+      {
+        "name": "eol",
+        "from": "2031-10-31",
+        "reason": "end of life of Python 3.15 (PEP 790); the schedule gives 2031-10, the last day of that month is used"
+      }
+    ]
+  }
+}
