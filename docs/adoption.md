@@ -150,3 +150,22 @@ git-vendored's scope is now limited to:
 - Host-side tool installs (git-semver, git-dogfood)
 - File-protection checks (`.vendored/check`)
 - Vendor feedback (``.vendored/feedback``)
+
+## 4. Updates Hand Over to the Target git-vendored
+
+From 0.1.0, the normal update (`.vendored/install all`, `git-vendored` by
+name, or git-vendored's repo; the `update-vendored` job runs
+`.vendored/install all --pr`) first resolves the target git-vendored through
+git and, when it is not the installed version, runs that version's installer
+with the same arguments. A repository whose installed version is defective
+runs the same job; nothing else is needed. If the target cannot be listed or
+fetched, the update fails with `::error::` and never falls back to the
+installed code.
+
+A repository on a version before 0.1.0 repairs with the bootstrap
+installer, from its root:
+
+```bash
+git clone --depth 1 --branch v<X.Y.Z> https://github.com/mangimangi/git-vendored.git <tmpdir>
+VENDOR_CHECKOUT=<tmpdir> bash <tmpdir>/install.sh <X.Y.Z>
+```

@@ -6,3 +6,4 @@ commands/
 .coverage
 .coverage.*
 .claude/worktrees/
+.real-install.*/

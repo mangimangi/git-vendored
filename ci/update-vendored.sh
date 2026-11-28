@@ -1,7 +1,9 @@
 #!/bin/bash
 # ci/update-vendored.sh - the step of git-vendored's own `update-vendored`
 # job: install or update vendors with the installed .vendored/install and
-# open a pull request.
+# open a pull request. The installed .vendored/install hands over to the
+# target git-vendored first (it runs that version's installer with the same
+# arguments), so the job works even when the installed version is defective.
 #
 # git-cicd hands the job's declared inputs to the step as CICD_INPUT_
 # variables: CICD_INPUT_VENDOR (default all), CICD_INPUT_VERSION (default

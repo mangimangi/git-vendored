@@ -20,6 +20,26 @@
       "setup": "ci/setup.sh",
       "steps": ["ci/test.sh"]
     },
+    "real-install": {
+      "name": "Real Install",
+      "on": ["open"],
+      "branches": ["**"],
+      "paths": [
+        ".vendored/**",
+        "templates/**",
+        "tests/**",
+        "install.sh",
+        "validate",
+        "VERSION",
+        "madreperla.yaml",
+        "pearls.yaml",
+        "pyproject.toml",
+        "ci/**"
+      ],
+      "manual": false,
+      "secrets": ["CICD_WRITE_TOKEN"],
+      "steps": ["ci/real-install.sh"]
+    },
     "vendor-check": {
       "name": "Vendor Check",
       "on": ["open"],
