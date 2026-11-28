@@ -388,6 +388,8 @@ git-vendored's own pull request checks, releases, vendor updates and vendor vali
 
 The version is raised in the pull request, not after the merge. A change to a file git-semver watches runs, on its branch, `.vendored/pkg/git-semver/git-semver bump patch --no-commit` (or `minor` / `major` when it breaks an adopter), commits the new `VERSION` with the change, and the `version-check` job confirms it against `main`. Merging the pull request into `main` runs `release`, which tags that commit `v<VERSION>` and publishes the GitHub release. Nothing is pushed to `main`: there is no bump commit and no bump pull request.
 
+A released version found defective is labelled, not retagged: `git-deps.labels.json` at the repository root holds the labels (`defect`, with the reason and the version that fixes it), written with `.vendored/pkg/git-semver/git-semver label <version> defect --reason "..." --fixed-in <version>` and listed with `git-semver labels`; v0.0.32 and v0.0.33 are labelled `defect`, fixed in 0.0.34.
+
 To start a release (it only tags what is already on the branch), an update or a validation by hand: Actions tab → **Manual** workflow → **Run workflow**, pick the branch (`main` for `release` and `update-vendored`), pick the job in the `job` dropdown (`release`, `update-vendored` or `validate`) and fill in the named fields of the inputs it declares, for example:
 
 | `job` | fields |

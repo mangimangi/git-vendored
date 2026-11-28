@@ -1,0 +1,23 @@
+{
+  "format": 1,
+  "versions": {
+    "v0.0.32": [
+      {
+        "name": "defect",
+        "reason": "an install through git fails inside a CI checkout that carries its own authorization header (Cannot access repo)",
+        "date": "2026-11-28",
+        "commit": "406ba81ac74b2caae9d208b1a10b8e60e71d093d",
+        "fixed_in": "0.0.34"
+      }
+    ],
+    "v0.0.33": [
+      {
+        "name": "defect",
+        "reason": "an install through git fails inside a CI checkout that carries its own authorization header (Cannot access repo)",
+        "date": "2026-11-28",
+        "commit": "ea4b453aa6767e7323c25f6945e223c4fe225e1b",
+        "fixed_in": "0.0.34"
+      }
+    ]
+  }
+}
