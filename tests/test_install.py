@@ -4424,7 +4424,12 @@ class TestRequireWriteTokenInCI:
                        for p in tmp_repo.rglob("*"))
         assert after == before
         assert json.loads(config_path.read_text()) == config
-        assert "CICD_WRITE_TOKEN" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert out.startswith("::error::--pr needs a CICD_WRITE_TOKEN secret "
+                              "in CI: without it the pull request would be "
+                              "opened with the workflow's own token")
+        assert "pass --allow-workflow-token. Nothing was changed." in out
+        assert "GIT_DEPS_OVERRIDES" not in out
 
     @pytest.mark.parametrize("argv, env", [
         (["install", "tool", "--pr", "--allow-workflow-token"],

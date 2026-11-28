@@ -768,9 +768,21 @@ class TestOverride:
         assert "tool: installing override next" in out
         assert '"overridden": true' in out
 
+    @pytest.mark.parametrize("in_ci", [False, True], ids=["local", "ci"])
+    @pytest.mark.parametrize("token", [None, "CICD_WRITE_TOKEN", "VENDOR_PAT"],
+                             ids=["no-token", "write-token", "vendor-pat"])
     def test_pr_refused_early_while_overrides_set(
             self, vendor_repo, adopter, git_deps_stub, remote, gh_log,
-            monkeypatch, capsys):
+            monkeypatch, capsys, in_ci, token):
+        # The override refusal wins over the missing-token refusal: in CI or
+        # not, with a write token or without (gv-1984). The test sets and
+        # clears both itself rather than inheriting them.
+        for name in ("GITHUB_ACTIONS", "CICD_WRITE_TOKEN", "VENDOR_PAT"):
+            monkeypatch.delenv(name, raising=False)
+        if in_ci:
+            monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        if token:
+            monkeypatch.setenv(token, "fake-write-token")
         repo, _, sha = self._next(vendor_repo)
         stub = git_deps_stub({"*": overridden("next", sha)})
         monkeypatch.setenv("GIT_DEPS_OVERRIDES", f"{repo.url}=next")
@@ -779,8 +791,9 @@ class TestOverride:
             _main(monkeypatch, repo.url, "--pr")
         assert exc.value.code == 1
         out = capsys.readouterr().out
-        assert "--pr is refused while GIT_DEPS_OVERRIDES is set" in out
+        assert "::error::--pr is refused while GIT_DEPS_OVERRIDES is set" in out
         assert "Nothing was changed." in out
+        assert "needs a CICD_WRITE_TOKEN" not in out
         assert stub.calls() == []
         assert remote() == before_refs and porcelain(adopter) == before_tree
         assert not gh_log.exists()

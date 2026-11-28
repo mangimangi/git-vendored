@@ -1873,7 +1873,9 @@ def require_write_token_in_ci(allow_workflow_token=False):
     workflows for it, so it gets no checks and cannot merge where a verdict
     is required, and where Actions may not open pull requests the run fails
     after pushing its branch. Outside CI (GITHUB_ACTIONS unset), or with
-    --allow-workflow-token, nothing is checked.
+    --allow-workflow-token, nothing is checked. run() calls it after
+    refuse_pr_under_override, so under an override that refusal is the one
+    given.
     """
     if allow_workflow_token or not os.environ.get("GITHUB_ACTIONS"):
         return
@@ -2507,8 +2509,10 @@ def run(args, parser):
         sys.exit(1)
 
     if args.pr:
-        require_write_token_in_ci(args.allow_workflow_token)
+        # The override refusal comes first: with an override active, --pr is
+        # refused because of it, in CI or not and with a token or without.
         refuse_pr_under_override()
+        require_write_token_in_ci(args.allow_workflow_token)
 
     # Migrate monolithic config.json to per-vendor configs/ if needed
     if _should_migrate_config():
