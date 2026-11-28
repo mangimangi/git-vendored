@@ -123,3 +123,13 @@ first_line() { head -n 1 "$STUB_LOG"; }
     [ -z "${GH_TOKEN+set}" ]
     [ -z "${GITHUB_TOKEN+set}" ]
 }
+
+@test "--allow-labelled is never passed, whatever the inputs" {
+    local version
+    for version in "" latest 0.0.33 "0.0.33 --allow-labelled"; do
+        : > "$STUB_LOG"
+        run_update CICD_INPUT_VENDOR=git-vendored CICD_INPUT_VERSION="$version" CICD_INPUT_PRIVATE=true
+        [ "$status" -eq 0 ]
+        ! logged "[--allow-labelled]" || false
+    done
+}
