@@ -14,7 +14,7 @@
 #   2. bootstraps the candidate, this commit's code:
 #      VENDOR_CHECKOUT=<checkout> bash <checkout>/install.sh $(cat VERSION)
 #
-# The cases:
+# The cases (the first three are about git-deps):
 #   absent   - git-deps is not installed. Installs $VENDOR_SPEC at
 #              $INSTALL_VERSION through git (`.vendored/install <spec>
 #              --version ...`), then updates it to $UPDATE_VERSION through
@@ -50,6 +50,27 @@
 #              git-vendored is the overridden vendor because its install.sh
 #              installs from VENDOR_CHECKOUT; git-semver's downloads files at
 #              tag v<version>, so it cannot install an unreleased commit.
+#   upgrade  - the update job's path, from an installed release to this
+#              commit (gv-27ec). The newest released git-vendored (the
+#              highest v<X.Y.Z> tag of $GV_URL) is bootstrapped with its own
+#              install.sh and registered (GIT_VENDORED_HANDOVER=<it>
+#              .vendored/install git-vendored --version <it>), git-deps is
+#              installed (it sorts before git-vendored), and
+#              `.vendored/install all` runs with GIT_DEPS_OVERRIDES setting
+#              git-vendored to the commit under test (the checkout's HEAD):
+#              the released installer hands over to it. git-vendored must
+#              end at that commit (version and .commit the sha,
+#              .vendored/install this checkout's templates/install), and the
+#              version reported for it must be the manifest's.
+#   first    - from the first release with the handover, $FIRST_RELEASE,
+#              registered, with git-semver $INSTALL_VERSION installed (it
+#              sorts before git-vendored), `.vendored/install all` without
+#              git-deps must end at the newest release: version, .commit
+#              (the tag's commit) and the reported version. Until a release
+#              with the gv-27ec fix exists the newest is $KNOWN_STUCK, which
+#              leaves git-vendored at $FIRST_RELEASE: then the case asserts
+#              exactly that known result and says so, so it cannot pass for
+#              another reason.
 #
 # The cases run once with no token (GH_TOKEN, GITHUB_TOKEN, CICD_READ_TOKEN,
 # CICD_WRITE_TOKEN and VENDOR_PAT unset), then, when the job's declared
@@ -72,6 +93,11 @@ GV_URL="https://github.com/mangimangi/git-vendored.git"
 LABELLED_VERSION="0.0.33"
 FIXED_IN="0.0.34"
 NOT_CONSULTED="labels were not consulted"
+FIRST_RELEASE="0.1.0"
+# The newest release without the gv-27ec fix: from a registered
+# $FIRST_RELEASE, `all` to it leaves git-vendored at $FIRST_RELEASE.
+KNOWN_STUCK="0.2.0"
+GV_MANIFEST=".vendored/manifests/git-vendored"
 
 CHECKOUT="$(pwd)"
 CANDIDATE="$(cat "$CHECKOUT/VERSION")"
@@ -151,6 +177,78 @@ bootstrap() {
     commit "bootstrap git-vendored $CANDIDATE"
 }
 
+# newest_release: the highest v<X.Y.Z> tag of git-vendored, without the v.
+newest_release() {
+    git ls-remote --tags --refs "$GV_URL" | python3 -c '
+import re, sys
+found = [tuple(map(int, m.groups())) for m in (
+    re.fullmatch(r"\S+\s+refs/tags/v(\d+)\.(\d+)\.(\d+)", line.strip())
+    for line in sys.stdin) if m]
+print(".".join(map(str, max(found))) if found else "")
+'
+}
+
+# tag_commit <version>: the commit git-vendored's tag v<version> names.
+tag_commit() {
+    local line
+    line="$(git ls-remote --tags "$GV_URL" "refs/tags/v$1^{}" "refs/tags/v$1" | tail -n 1)"
+    echo "${line%%[[:space:]]*}"
+}
+
+# bootstrap_release <version>: git-vendored <version> as released, installed
+# with its own install.sh, then registered by that release without a
+# handover (as every tool repository has it).
+bootstrap_release() {
+    local version="$1" release=".git/gv-release"
+    git init -q .
+    copy_extraheaders "$PWD"
+    git clone -q --depth 1 --branch "v$version" -c advice.detachedHead=false \
+        "$GV_URL" "$release" || fail "cannot clone git-vendored v$version"
+    VENDOR_CHECKOUT="$PWD/$release" bash "$release/install.sh" "$version"
+    rm -rf "$release"
+    GIT_VENDORED_HANDOVER="$version" python3 .vendored/install git-vendored --version "$version"
+    [ -f "$GV_MANIFEST.registry" ] || fail "git-vendored $version did not register itself"
+    [ "$(cat "$GV_MANIFEST.version")" = "$version" ] \
+        || fail "git-vendored is not at $version after its bootstrap"
+    commit "bootstrap and register git-vendored $version"
+}
+
+# reported_version <log>: the new_version the installer printed for
+# git-vendored (results=<json> for several vendors, else key=value lines).
+reported_version() {
+    python3 -c '
+import json, sys
+lines = open(sys.argv[1]).read().splitlines()
+found, vendor = "", None
+for line in lines:
+    key, _, value = line.partition("=")
+    if key == "results":
+        for r in json.loads(value):
+            if r.get("vendor") == "git-vendored":
+                found = str(r.get("new_version"))
+    elif key == "vendor":
+        vendor = value
+    elif key == "new_version" and vendor == "git-vendored":
+        found = value
+print(found)
+' "$1"
+}
+
+# expect_gv <version> <commit> <log>: git-vendored's manifests, and the
+# version reported for it, after an update. An empty <commit> is not
+# checked (a release bootstrapped with install.sh records none).
+expect_gv() {
+    local have
+    have="$(cat "$GV_MANIFEST.version" 2>/dev/null || true)"
+    [ "$have" = "$1" ] || fail "git-vendored is at '$have', expected $1"
+    if [ -n "$2" ]; then
+        have="$(cat "$GV_MANIFEST.commit" 2>/dev/null || true)"
+        [ "$have" = "$2" ] || fail "git-vendored's commit is '$have', expected $2"
+    fi
+    have="$(reported_version "$3")"
+    [ "$have" = "$1" ] || fail "git-vendored was reported at '$have', its manifest says $1"
+}
+
 install_git_deps() {
     python3 .vendored/install "$GIT_DEPS_SPEC" --version "$GIT_DEPS_VERSION"
     [ -x "$GIT_DEPS" ] || fail "$GIT_DEPS is not installed"
@@ -224,12 +322,49 @@ case_override() {
     echo "real-install: git-vendored installed at override $sha"
 }
 
+case_upgrade() {
+    local released sha log="$SCRATCH_LOG"
+    released="$(newest_release)"
+    [ -n "$released" ] || fail "cannot read the releases of $GV_URL"
+    bootstrap_release "$released"
+    install_git_deps
+    sha="$(git -C "$CHECKOUT" rev-parse HEAD)"
+    GIT_DEPS_OVERRIDES="$GV_URL=$sha" run_logged "$log" python3 .vendored/install all \
+        || fail "all from git-vendored $released to $sha failed"
+    expect_in "$log" "handing over to override $sha ($sha)"
+    expect_gv "$sha" "$sha" "$log"
+    cmp -s .vendored/install "$CHECKOUT/templates/install" \
+        || fail ".vendored/install is not the installer under test"
+    echo "real-install: all from registered git-vendored $released ended at $sha"
+}
+
+case_first() {
+    local newest log="$SCRATCH_LOG"
+    newest="$(newest_release)"
+    [ -n "$newest" ] || fail "cannot read the releases of $GV_URL"
+    bootstrap_release "$FIRST_RELEASE"
+    python3 .vendored/install "$VENDOR_SPEC" --version "$INSTALL_VERSION"
+    check_installed "$INSTALL_VERSION"
+    commit "install $VENDOR_NAME $INSTALL_VERSION"
+    run_logged "$log" python3 .vendored/install all \
+        || fail "all from git-vendored $FIRST_RELEASE failed"
+    if [ "$newest" = "$KNOWN_STUCK" ]; then
+        # The known defect (gv-27ec), until a release with the fix exists.
+        expect_in "$log" "Coordinator updated on disk, re-executing"
+        expect_gv "$FIRST_RELEASE" "" "$log"
+        echo "real-install: known result: the newest release, $KNOWN_STUCK, leaves a registered $FIRST_RELEASE at $FIRST_RELEASE (gv-27ec; fixed in the next release)"
+        return 0
+    fi
+    expect_gv "$newest" "$(tag_commit "$newest")" "$log"
+    echo "real-install: all from registered git-vendored $FIRST_RELEASE ended at $newest"
+}
+
 # run_case <case> <label> [token]: one case in a fresh scratch repository.
 run_case() {
     local name="$1" label="$2" token="${3:-}" scratch status
     scratch="$(mktemp -d "$CHECKOUT/.real-install.XXXXXX")"
     SCRATCHES+=("$scratch")
-    echo "real-install: $label run, git-deps $name"
+    echo "real-install: $label run, case $name"
     # The subshell is not in an `||` list, so `set -e` holds inside it.
     set +e
     (
@@ -244,15 +379,15 @@ run_case() {
     )
     status=$?
     set -e
-    [ "$status" -eq 0 ] || fail "$label run, git-deps $name, failed (exit $status)"
+    [ "$status" -eq 0 ] || fail "$label run, case $name, failed (exit $status)"
     rm -rf "$scratch"
-    echo "real-install: $label run, git-deps $name, passed"
+    echo "real-install: $label run, case $name, passed"
 }
 
-# run_once <label> [token]: the three cases.
+# run_once <label> [token]: the five cases.
 run_once() {
     local name
-    for name in absent present override; do
+    for name in absent present override upgrade first; do
         run_case "$name" "$@"
     done
     echo "real-install: $1 run passed"

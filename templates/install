@@ -1631,6 +1631,7 @@ def install_existing_vendor(vendor_name, vendor_config, requested_version,
 
         print(f"{vendor_name}: {current_version or 'none'} -> {target_version}")
         snapshot = snapshot_vendor_state(vendor_name)
+        coordinator = _coordinator_hash()
         manifest_files = download_and_run_install(repo, resolved.version,
                                                   token,
                                                   vendor_name=vendor_name,
@@ -1657,7 +1658,7 @@ def install_existing_vendor(vendor_name, vendor_config, requested_version,
     # Self-bootstrap: if install.sh updated the coordinator on disk,
     # re-exec so post-install steps use the new code.
     if not post_install_only:
-        _maybe_reexec()
+        _maybe_reexec(coordinator)
 
     # Cache resolved deps
     if deps:
@@ -2003,7 +2004,12 @@ def create_pull_request(results):
         ["git", "fetch", "origin", branch],
         capture_output=True,
     )
-    push_result = push_branch(branch, pat if keep_workflows else None)
+    # Every push is made with the write token when it is set, not only one
+    # that carries workflow files: a push with the checkout's GITHUB_TOKEN
+    # to a branch whose pull request already exists starts no checks there
+    # (gv-27ec: a later `all` run updated chore/install-vendors as
+    # github-actions[bot], and the new head got no verdict).
+    push_result = push_branch(branch, pat)
     if (push_result.returncode != 0 and keep_workflows
             and "workflow" in (push_result.stderr or "").lower()):
         # The write token may not write workflow files: leave them out and push
@@ -2025,7 +2031,7 @@ def create_pull_request(results):
             ["git", "commit", "--no-verify", "-m", title],
             check=True, capture_output=True,
         )
-        push_result = push_branch(branch, None)
+        push_result = push_branch(branch, pat)
     if push_result.returncode != 0:
         print(f"git push failed (exit {push_result.returncode}):")
         print(f"  stdout: {_scrub(push_result.stdout, pat)}")
@@ -2208,6 +2214,10 @@ def _should_migrate_project_configs():
 
 # ── Self-bootstrap ────────────────────────────────────────────────────────
 
+# _maybe_reexec's default: whether the install changed the coordinator is
+# not known, so only the running and on-disk installers are compared.
+_UNKNOWN = object()
+
 def _file_hash(path):
     """Return SHA-256 hex digest of a file's contents."""
     h = hashlib.sha256()
@@ -2217,18 +2227,38 @@ def _file_hash(path):
     return h.hexdigest()
 
 
-def _maybe_reexec():
-    """Re-exec with the new on-disk coordinator if it changed.
+def _coordinator_hash():
+    """SHA-256 of the on-disk .vendored/install, or None when it is absent."""
+    if not os.path.isfile(_HV_INSTALLED):
+        return None
+    return _file_hash(_HV_INSTALLED)
 
-    After install.sh writes a new .vendored/install, the in-memory
-    coordinator is stale.  Re-exec so post-install steps (PR creation,
-    output) run using the new code.
+
+def _maybe_reexec(before=_UNKNOWN):
+    """Re-exec with the new on-disk coordinator if this install wrote it.
+
+    After git-vendored's install.sh writes a new .vendored/install, the
+    in-memory coordinator is stale.  Re-exec so post-install steps (PR
+    creation, output) run using the new code.
+
+    `before` is _coordinator_hash() taken before the install: when the
+    on-disk coordinator is the same as then, this install did not write it
+    and nothing is re-executed (another vendor's install never makes the
+    older .vendored/install the one to run). Never under a handover
+    (GIT_VENDORED_HANDOVER set): the running installer is the target
+    version's, from its checkout, and .vendored/install on disk is the older
+    one it is replacing (gv-27ec: re-executing it after the first vendor
+    left git-vendored itself at the old version).
 
     Only called when --post-install-only is NOT already set (guards
     against infinite re-exec).
     """
-    install_on_disk = ".vendored/install"
+    if os.environ.get(HANDOVER_ENV):
+        return
+    install_on_disk = _HV_INSTALLED
     if not os.path.isfile(install_on_disk):
+        return
+    if before is not _UNKNOWN and _file_hash(install_on_disk) == before:
         return
 
     running_script = os.path.abspath(__file__)
