@@ -1,16 +1,4 @@
 {
-  "_vendor": {
-    "repo": "mangimangi/git-semver",
-    "install_branch": "chore/install-git-semver",
-    "protected": [
-      ".semver/**",
-      ".github/workflows/version-bump.yml",
-      ".github/workflows/release.yml"
-    ],
-    "allowed": [
-      ".vendored/configs/git-semver.json"
-    ]
-  },
   "version_file": "VERSION",
   "files": [
     "install.sh",
