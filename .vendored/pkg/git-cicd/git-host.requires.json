@@ -1,0 +1,11 @@
+{
+  "format": 1,
+  "tool": "git-cicd",
+  "requires": [
+    {"fact": "branch.required_statuses", "pattern": "main",
+     "is": ["Verdict / git-cicd:verdict"],
+     "why": "git-cicd reports a change's verdict only as this status, so unless main requires it a change with a failed or pending verdict can still land on main, the branch the documented setup merges into."},
+    {"fact": "ci.schedules_enabled", "is": true,
+     "why": "git-cicd starts a job with cron in on only from the host's scheduled CI runs, so with schedules off such a job silently never runs; this holds for the documented setup, where the weekly update of the vendored tools is such a job."}
+  ]
+}
