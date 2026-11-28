@@ -2,6 +2,7 @@
   "version_file": "VERSION",
   "files": [
     "install.sh",
+    "git-host.requires.json",
     "validate",
     "templates/**",
     "docs/**",

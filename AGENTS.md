@@ -78,8 +78,8 @@ validate         repo=owner/repo                  # version defaults to latest
 
 The version is raised in the pull request (`"bump_on": "pull_request"` in
 `.vendored/configs/git-semver.json`). A change to a file listed in its `files`
-(`install.sh`, `validate`, `templates/**`, `docs/**`, `AGENTS.md`,
-`README.md`) runs `.vendored/pkg/git-semver/git-semver bump patch --no-commit`
+(`install.sh`, `git-host.requires.json`, `validate`, `templates/**`,
+`docs/**`, `AGENTS.md`, `README.md`) runs `.vendored/pkg/git-semver/git-semver bump patch --no-commit`
 (`minor`/`major` if it breaks an adopter) and commits `VERSION` with the
 change; the `version-check` job (pull requests into `main`) runs
 `.vendored/pkg/git-semver/git-semver check-bump` and fails if the version was

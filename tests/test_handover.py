@@ -423,6 +423,8 @@ def git_vendored_release(vendor_repo, version):
     """A file:// git-vendored at `version`: this commit's code."""
     repo = vendor_repo("git-vendored")
     shutil.copy(ROOT / "install.sh", repo.path / "install.sh")
+    shutil.copy(ROOT / "git-host.requires.json",
+                repo.path / "git-host.requires.json")
     shutil.copytree(ROOT / "templates", repo.path / "templates",
                     ignore=shutil.ignore_patterns("__pycache__"))
     repo.commit("release")
@@ -486,6 +488,13 @@ class TestBrokenInstalledInstaller:
             "9.0.0"
         assert (path / ".vendored" / "install").read_text() == \
             INSTALL.read_text()
+        # The upgrade installs what git-vendored requires of its host, under
+        # .vendored/pkg/git-vendored/, and lists it in the manifest.
+        requires = ".vendored/pkg/git-vendored/git-host.requires.json"
+        assert (path / requires).read_text() == \
+            (ROOT / "git-host.requires.json").read_text()
+        assert requires in \
+            (manifests / "git-vendored.files").read_text().splitlines()
         tool_version = (manifests / "tool.version").read_text().strip()
         if target == "all":
             assert tool_version == "1.1.0"
