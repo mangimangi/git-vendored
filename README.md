@@ -163,7 +163,7 @@ The install uses two secrets, split by what a token may do. A git-cicd job is gi
 
 | Token | What the install does with it | Read in this order | Fine-grained token permissions (on the repositories named) | Classic token scopes |
 |-------|-------------------------------|--------------------|-------------------------------------------------------------|----------------------|
-| `CICD_WRITE_TOKEN` | proposes changes: pushes the install branch (with its workflow files) and opens the PR (requesting auto-merge for a vendor whose `automerge` is `true`), so the PR's checks run | `CICD_WRITE_TOKEN`, then `VENDOR_PAT` | consuming repository: **Contents** read/write, **Pull requests** read/write, **Workflows** read/write | `repo`, `workflow` |
+| `CICD_WRITE_TOKEN` | proposes changes: pushes the install branch (with its workflow files) and opens the PR (requesting auto-merge when every vendor it updates has `automerge` `true`), so the PR's checks run | `CICD_WRITE_TOKEN`, then `VENDOR_PAT` | consuming repository: **Contents** read/write, **Pull requests** read/write, **Workflows** read/write | `repo`, `workflow` |
 | `CICD_READ_TOKEN` | reads a private vendor repository (`private: true`, `--private`); cannot write | `CICD_READ_TOKEN`, then `CICD_WRITE_TOKEN`, then `VENDOR_PAT` | each private vendor repository: **Contents** read-only (and **Metadata** read-only, which GitHub adds) | `repo` |
 | `GITHUB_TOKEN` (the workflow's own) | reads public vendors; pushes the branch without workflow files; opens the PR only with `--allow-workflow-token` or outside CI | | | |
 
@@ -177,6 +177,8 @@ GitHub starts no workflows for a pull request opened with a workflow's own `GITH
 - **Outside CI** (`GITHUB_ACTIONS` unset) nothing is checked, and the PR is opened with whatever token `gh` has.
 
 If the PR cannot be opened after the branch was pushed, the install names the branch, says how to open the PR by hand and exits non-zero; a PR that already exists for the branch is reused.
+
+**Auto-merge.** One rule decides for a PR that updates one vendor and for one that updates several (`all` with more than one new release, on `chore/install-vendors`): auto-merge (squash, when checks pass) is requested when **every vendor the PR changes** has `"automerge": true`, and not when any one of them has it `false` or unset. Only the changed vendors decide: one an `all` run skipped (unreadable, refused for a label) or found current does not count. The PR description says which in one line: `**Auto-merge:** requested: every updated vendor (a, b) allows it`, or `**Auto-merge:** not requested: c does not allow it`. Where the host does not allow auto-merge the request is refused, the PR stays open and the run still succeeds, printing `Auto-merge could not be requested for <url> ...; the pull request stays open for a person to merge`. A removal (`.vendored/remove --pr`) never requests it.
 
 ### Workflow files and `CICD_WRITE_TOKEN`
 
@@ -266,7 +268,7 @@ Each vendor has its own config file at `.vendored/configs/<vendor>.json`:
 | `install_branch` | yes | Branch prefix for vendor update PRs |
 | `allowed` | no | Glob patterns of vendor-managed files that users *can* edit |
 | `private` | no | If `true`, the vendor is read with `CICD_READ_TOKEN` (else `CICD_WRITE_TOKEN`) |
-| `automerge` | no | If `true`, request auto-merge on vendor update PRs (default: `false`); where the host does not allow auto-merge, the request is ignored and the PR stays open |
+| `automerge` | no | If `true`, request auto-merge on vendor update PRs (default: `false`). A PR that updates several vendors (`chore/install-vendors`) requests it only when every vendor it changes has `true`; one with `false` or unset is enough to not request it, and a vendor the run skipped does not count. Where the host does not allow auto-merge, the request is ignored and the PR stays open |
 | `dogfood` | no | If `true`, skips `VENDOR_INSTALL_DIR` (installs into framework paths) |
 
 **Backwards compatibility:** If `.vendored/configs/` has no `.json` files, the framework falls back to reading from a monolithic `.vendored/config.json` with a `vendors` key. The first time `install` runs after upgrading, it automatically migrates the monolithic config into per-vendor files.
