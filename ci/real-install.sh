@@ -320,8 +320,11 @@ print(found)
 }
 
 # expect_gv <version> <commit> <log>: git-vendored's manifests, and the
-# version reported for it, after an update. An empty <commit> is not
-# checked (a release bootstrapped with install.sh records none).
+# version reported for it, after an update that changed it (results= lists
+# only changed vendors: upgrade, unreadable and legacy's first `all` start
+# from a release, so git-vendored changes; after a run that finds it
+# current, use expect_gv_unchanged). An empty <commit> is not checked (a
+# release bootstrapped with install.sh records none).
 expect_gv() {
     local have
     have="$(cat "$GV_MANIFEST.version" 2>/dev/null || true)"
