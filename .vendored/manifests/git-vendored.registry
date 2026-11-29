@@ -8,5 +8,6 @@
   ],
   "allowed": [
     ".vendored/config.json"
-  ]
+  ],
+  "automerge": true
 }

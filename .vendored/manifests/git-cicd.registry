@@ -7,5 +7,6 @@
   "allowed": [
     ".vendored/configs/git-cicd.json",
     ".github/workflows/git-cicd-*.yml"
-  ]
+  ],
+  "automerge": true
 }
