@@ -51,6 +51,18 @@ result line per baseline. It pushes nothing and opens no pull request. It
 overlaps `real-install` on purpose (that one is this repository's own). Run it
 by hand from the repository root: `.vendored/pkg/git-dev/upgrade-check`.
 
+git-vendored ships two git-cicd jobs for other repositories to include:
+`install.sh` installs `templates/jobs.json`, `templates/update-vendored.sh`
+and `templates/remove-vendored.sh` as `.vendored/pkg/git-vendored/jobs.json`,
+`update-vendored.sh` and `remove-vendored.sh` (listed in the manifest,
+protected). A repository takes them with an include line whose limit gives
+each job `CICD_WRITE_TOKEN` (README, "The jobs git-vendored ships");
+`tests/test_shipped_jobs.py` validates the file with git-cicd's own
+validation. No git-vendored command reads them. This repository still runs
+its own `ci/update-vendored.sh` and `ci/remove-vendored.sh` (the sources of
+the shipped scripts; a fix goes into both) until a release that ships them
+is installed here.
+
 Release, vendor update, vendor removal and vendor validation are git-cicd jobs too
 (`.vendored/configs/git-cicd.json`): `release` (runs on merge to `main`;
 `.vendored/pkg/git-semver/release` tags the landed commit `v<VERSION>` and
@@ -165,7 +177,9 @@ tripwire one first on `PATH` and one installed as the vendor git-deps).
 `install.sh`, `templates/lib/vendor-helpers.sh` and the `ci/` scripts have
 bats tests under `tests/bats/` (`install.bats`, `vendor-helpers.bats`,
 `ci-setup.bats`, `ci-test.bats`, `ci-vendor-check.bats`,
-`ci-update-vendored.bats`, `ci-validate.bats`, `ci-real-install.bats`). `ci/test.sh` runs
+`ci-update-vendored.bats`, `ci-remove-vendored.bats`, `ci-validate.bats`,
+`ci-real-install.bats`, and `shipped-update-vendored.bats`,
+`shipped-remove-vendored.bats` for the shipped step scripts). `ci/test.sh` runs
 them after pytest, and a failing bats test fails the `test` job. They stub
 `curl`, `gh`, `git`, `uv`, the Python interpreters and `bats` on a temporary `PATH`
 and run in temp dirs: no network, nothing installed. `ci/setup.sh` provides
