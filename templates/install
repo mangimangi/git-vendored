@@ -44,11 +44,23 @@ Environment:
     GITHUB_TOKEN     - Auth for public repos; opens the PR in --pr mode when
                        no write token is set (such a PR gets no checks)
     GH_TOKEN         - Fallback auth token
-    GIT_DEPS_OVERRIDES - Read by git-deps, never by this installer: a vendor
-                       git-deps answers as overridden is fetched at the
-                       override's commit, its manifest records the ref and
-                       the sha, and a warning says so. --pr is refused while
-                       it is set (only whether it is set is checked).
+    GIT_DEPS_OVERRIDES - Installs vendors at an unreleased ref, for one
+                       run (a test). Read by this installer: a
+                       comma-separated list of <name-or-source>=<ref>
+                       pairs when the value contains `=` (each split on
+                       its last `=`), else the path of a JSON file holding
+                       an object of strings. A key names a vendor by its
+                       name or its source URL, with or without `git:`. A
+                       40-hex ref is a commit (fetched to confirm it); any
+                       other ref is a tag (an annotated tag's commit), then
+                       a branch, looked up with `git ls-remote`. The vendor
+                       is fetched at that commit, no label is consulted, a
+                       warning names the ref and the sha, and its manifest
+                       records the ref (the bare X.Y.Z for a vX.Y.Z tag)
+                       and the sha. A key that names no vendor of the run is
+                       said once; a malformed value or a ref the source does
+                       not have stops the run with nothing changed. --pr is
+                       refused while it is set (an empty value is unset).
 
     The arguments can also be given through the environment (command-line
     arguments win):
@@ -543,15 +555,13 @@ def pick_version(tags, requested_version, prefix=""):
     return Resolved(choice.version, choice.tag, choice.commit), None
 
 
-# ── Overrides through git-deps ────────────────────────────────────────────
+# ── git-deps ──────────────────────────────────────────────────────────────
 #
-# Until git-vendored reads GIT_DEPS_OVERRIDES itself, an override is honoured
-# through git-deps's `resolve --json` answer (format 1) when git-deps is
-# installed: an `"overridden": true` answer is installed at its commit.
-# Versions and labels are git-vendored's own (resolve_version).
+# Versions, labels and overrides are git-vendored's own (resolve_version,
+# and the "Labels and overrides" section at the end). What is left here
+# only finds an installed git-deps; gv-4842.4 removes it.
 
 GIT_DEPS_INSTALLED = ".vendored/pkg/git-deps/git-deps"
-GIT_DEPS_FORMAT = 1
 # Set once the "labels were not consulted" warning is printed (once a run).
 _LABELS_NOT_CONSULTED_SAID = False
 
@@ -565,60 +575,6 @@ def find_git_deps():
     if os.path.isfile(GIT_DEPS_INSTALLED):
         return GIT_DEPS_INSTALLED
     return shutil.which("git-deps")
-
-
-def ask_git_deps(repo, request, token):
-    """Ask git-deps how `request` resolves for `repo`: (answer, None).
-
-    (None, why) when git-deps is absent or cannot be used: not found, it
-    cannot be run, its output is not exactly one JSON object, or the
-    object's `format` is not 1. The token reaches git-deps only through the
-    environment (_git_env, the vendor URL's scoped header), never in argv.
-    """
-    exe = find_git_deps()
-    if exe is None:
-        return None, (f"not found (no {GIT_DEPS_INSTALLED}, "
-                      "no git-deps on PATH)")
-    url = vendor_git_url(repo)
-    try:
-        result = subprocess.run(
-            [exe, "resolve", "--source", f"git:{url}", "--request",
-             request or "latest", "--json"],
-            capture_output=True, text=True, env=_git_env(token, url),
-        )
-    except OSError as e:
-        return None, f"could not be used ({exe} cannot be run: {e.strerror or e})"
-    try:
-        answer = json.loads(result.stdout)
-    except ValueError:
-        answer = None
-    if not isinstance(answer, dict):
-        return None, (f"could not be used ({exe} did not print one JSON "
-                      f"object, exit {result.returncode})")
-    if answer.get("format") != GIT_DEPS_FORMAT:
-        return None, (f"could not be used ({exe} answered format "
-                      f"{answer.get('format')!r}, this installer reads "
-                      f"format {GIT_DEPS_FORMAT})")
-    return answer, None
-
-
-def _overridden(vendor_name, answer):
-    """Resolved for an override (`"overridden": true`), or None.
-
-    The commit is the answer's sha and the ref its `override` (a branch, a
-    tag or a sha), recorded as the manifest's version; install.sh is given
-    the bare version when the ref is a vX.Y.Z tag, else the ref. Labels are
-    not consulted: git-deps does not read them for an overridden source.
-    """
-    ref, sha = answer.get("override"), answer.get("sha")
-    if not (isinstance(ref, str) and ref and isinstance(sha, str) and sha):
-        return None
-    version = answer.get("version")
-    if not (isinstance(version, str) and version):
-        version = ref
-    print(f"::warning::{vendor_name}: installing override {ref} ({sha}), "
-          "not a release; labels not consulted")
-    return Resolved(version, ref, sha, ref)
 
 
 ALLOW_LABELLED_FLAG = "--allow-labelled"
@@ -684,8 +640,71 @@ def _labelled(vendor_name, repo, requested_version, choice, token,
     raise LabelledVersionRefused(vendor_name, requested_version)
 
 
+def vendor_override(name, repo, token):
+    """Resolved at GIT_DEPS_OVERRIDES's ref for this vendor, or None.
+
+    The ref's commit is fetched by sha; the manifest records the bare
+    version for a vX.Y.Z tag ref, else the ref, and the sha as the commit.
+    No label is consulted. A malformed value or a ref the source does not
+    have stops the run (exit 1) before anything of the vendor is written.
+    """
+    if not overrides_set():
+        return None
+    found, why = find_override(name, vendor_git_url(repo), token)
+    if found is None and why is None:
+        return None
+    if found is None:
+        print(f"::error::{_scrub(why, token)}")
+        print("Nothing was installed.")
+        sys.exit(1)
+    ref, sha = found
+    version = override_version(ref)
+    print(f"::warning::{name}: installing override {ref} ({sha}), "
+          "not a release; labels not consulted")
+    sys.stdout.flush()
+    return Resolved(version, ref, sha, version)
+
+
+def prepare_overrides(run_vendors):
+    """Check GIT_DEPS_OVERRIDES before anything changes; say unused keys.
+
+    `run_vendors` is [(name, vendor_config)] of the vendors the run names.
+    A malformed value, or a ref one of them does not have, stops the run
+    (exit 1) with nothing changed. A key that names none of them is said
+    once and is not an error.
+    """
+    overrides, why = parse_overrides(os.environ.get(OVERRIDES_ENV, ""))
+    if overrides is None:
+        print(f"::error::{why}")
+        print("Nothing was changed.")
+        sys.exit(1)
+    used = set()
+    for name, vendor_config in run_vendors:
+        repo = vendor_config.get("repo")
+        if not repo:
+            continue
+        url = vendor_git_url(repo)
+        keys = [k for k in overrides if override_matches(k, name, url)]
+        if not keys:
+            continue
+        used.update(keys)
+        try:
+            token = get_auth_token(vendor_config)
+        except VendorUnreadable:
+            sys.exit(1)
+        found, why = find_override(name, url, token)
+        if found is None:
+            print(f"::error::{_scrub(why, token)}")
+            print("Nothing was changed.")
+            sys.exit(1)
+    for key in overrides:
+        if key not in used:
+            print(f"{OVERRIDES_ENV}: {key} names no vendor of this run; "
+                  "it is not used")
+
+
 def resolve_version(vendor_name, repo, requested_version, token, prefix="",
-                    allow_labelled=False):
+                    allow_labelled=False, name=None):
     """Resolve the version, tag and commit to install for a vendor.
 
     The single place a requested version becomes a tag and a commit: from
@@ -697,15 +716,13 @@ def resolve_version(vendor_name, repo, requested_version, token, prefix="",
     out raises LabelledVersionRefused, unless it was named and
     `allow_labelled` is set (--allow-labelled). A labels file that cannot
     be read stops the vendor (VendorUnreadable): it is never resolved from
-    its tags alone.
+    its tags alone. A vendor GIT_DEPS_OVERRIDES names (by `name`, else
+    `vendor_name`, or by its source) is resolved at the override's commit
+    instead (vendor_override).
     """
-    if not prefix:
-        answer, _ = ask_git_deps(repo, requested_version, token)
-        if (isinstance(answer, dict) and answer.get("status") == "ok"
-                and answer.get("overridden") is True):
-            resolved = _overridden(vendor_name, answer)
-            if resolved is not None:
-                return resolved
+    override = vendor_override(name or vendor_name, repo, token)
+    if override is not None:
+        return override
     tags = list_tags(repo, token)
     labels, why = read_labels(vendor_git_url(repo), token)
     if labels is None:
@@ -1323,7 +1340,7 @@ def install_new_vendor(repo, version, token, name=None, deps_mode=None,
 
     # Pre-validate: the version's tag, then that tag has an installer
     resolved = resolve_version(repo, repo, version, token,
-                               allow_labelled=allow_labelled)
+                               allow_labelled=allow_labelled, name=name)
     with fetch_vendor(repo, resolved.tag, token, resolved.commit,
                       by_commit=bool(resolved.override)) as checkout:
         check_install_sh(checkout, repo)
@@ -1801,18 +1818,14 @@ def require_write_token_in_ci(allow_workflow_token=False):
     sys.exit(1)
 
 
-OVERRIDES_ENV = "GIT_DEPS_OVERRIDES"
-
-
 def refuse_pr_under_override():
     """Fail --pr while GIT_DEPS_OVERRIDES is set, before anything changes.
 
     An override installs a vendor at an unreleased ref, for a test
-    workspace: such an install is never proposed to a repository (git-deps
-    advises a tool that releases to refuse while it is set). Only whether
-    the variable is set is checked; its value is git-deps's to read.
+    workspace: such an install is never proposed to a repository. The
+    variable counts as set when its value is not empty.
     """
-    if not os.environ.get(OVERRIDES_ENV):
+    if not overrides_set():
         return
     print(f"::error::--pr is refused while {OVERRIDES_ENV} is set: an "
           "override installs a vendor at an unreleased ref, for a test, and "
@@ -1837,7 +1850,8 @@ def create_pull_request(results, skipped=None):
     overridden = [r["vendor"] for r in results if r.get("overridden")]
     if overridden:
         print(f"::error::No pull request: {', '.join(overridden)} "
-              "installed at a git-deps override (an unreleased ref, for a "
+              "installed at a GIT_DEPS_OVERRIDES override (an unreleased "
+              "ref, for a "
               "test); nothing was pushed.")
         sys.exit(1)
     meta = get_pr_metadata(results, skipped)
@@ -2445,9 +2459,31 @@ def main():
         sys.exit(1)
 
 
+def _run_vendors(args, vendors, registered_name, gv_registry):
+    """[(name, vendor_config)] of the vendors this run names, as run() does."""
+    target = args.target
+    if target == "all":
+        named = list(vendors.items())
+        if gv_registry:
+            named.insert(0, (GIT_VENDORED, gv_registry))
+        return named
+    if _is_repo_spec(target):
+        if registered_name:
+            return [(registered_name, vendors[registered_name])]
+        return [(args.name or vendor_name_for(target),
+                 {"repo": target, "private": bool(args.private)})]
+    if gv_registry:
+        return [(GIT_VENDORED, gv_registry)]
+    if target in vendors:
+        return [(target, vendors[target])]
+    return []
+
+
 def run(args, parser):
     """main() once the arguments are parsed."""
-    _LABELS_READ.clear()  # a run reads each source's labels afresh
+    # A run reads each source's labels and override refs afresh.
+    _LABELS_READ.clear()
+    _OVERRIDE_SHAS.clear()
 
     # Query commands: --list doesn't need a target
     if args.list_vendors:
@@ -2527,6 +2563,8 @@ def run(args, parser):
     gv_registry = None
     if args.target in ("all", GIT_VENDORED):
         gv_registry = unregistered_git_vendored(vendors)
+    prepare_overrides(_run_vendors(args, vendors, registered_name,
+                                   gv_registry))
     if gv_registry:
         register_git_vendored(gv_registry)
 
@@ -3247,6 +3285,161 @@ def choose_version(tags, labels, requested, prefix=""):
             return Choice(version, tag, commit, None, (), passed)
         passed.append((version, ruling))
     return Choice(None, None, None, "all-labelled", (), passed)
+
+
+# ── Overrides for one run (GIT_DEPS_OVERRIDES) ────────────────────────────
+#
+# The value is a comma-separated list of `<name-or-source>=<ref>` pairs when
+# it contains `=` (each split on its last `=`), else the path of a JSON file
+# holding an object of strings. A key names a vendor by its name or by its
+# source URL, with or without a `git:` prefix. A 40-character lowercase hex
+# ref is a commit, confirmed by fetching it; any other ref is looked up with
+# `git ls-remote` as a tag (an annotated tag's commit), then as a branch. An
+# empty value is no value. An override installs at its commit, records the
+# ref and the sha, consults no label, and is never proposed (--pr is
+# refused while the value is non-empty).
+
+_SHA_DIGITS = set("0123456789abcdef")
+# (url, ref) -> sha already looked up this run.
+_OVERRIDE_SHAS = {}
+
+
+def overrides_set():
+    """True when GIT_DEPS_OVERRIDES has a value (empty is no value)."""
+    return bool(os.environ.get(OVERRIDES_ENV, "").strip())
+
+
+def parse_overrides(value):
+    """{key: ref} from a GIT_DEPS_OVERRIDES value: (overrides, None).
+
+    (None, why) for a malformed value: a pair without a key or a ref, a
+    file that cannot be read, is not valid JSON or is not an object of
+    non-empty strings. An empty value is {}.
+    """
+    value = (value or "").strip()
+    if not value:
+        return {}, None
+    overrides = {}
+    if "=" in value:
+        for pair in value.split(","):
+            key, sep, ref = pair.rpartition("=")
+            key, ref = key.strip(), ref.strip()
+            if not sep or not key or not ref:
+                return None, (f"{OVERRIDES_ENV}: {pair.strip()!r} is not a "
+                              "<name-or-source>=<ref> pair")
+            overrides[key] = ref
+        return overrides, None
+    try:
+        with open(value) as f:
+            data = json.load(f)
+    except OSError as e:
+        return None, (f"{OVERRIDES_ENV}: cannot read the file {value!r} "
+                      f"({e.strerror or e})")
+    except ValueError as e:
+        return None, f"{OVERRIDES_ENV}: {value!r} is not valid JSON ({e})"
+    if not isinstance(data, dict):
+        return None, f"{OVERRIDES_ENV}: {value!r} does not hold a JSON object"
+    for key, ref in data.items():
+        if not (isinstance(ref, str) and ref.strip() and key.strip()):
+            return None, (f"{OVERRIDES_ENV}: {value!r}: {key!r} is not a "
+                          "non-empty name or source with a non-empty ref "
+                          "string")
+        overrides[key.strip()] = ref.strip()
+    return overrides, None
+
+
+def override_matches(key, name, url):
+    """True when `key` names the vendor `name` whose source is `url`."""
+    bare = key[len("git:"):] if key.startswith("git:") else key
+    return bare == name or bare == url or _hv_url(bare) == url
+
+
+def override_ref(overrides, name, url):
+    """(key, ref) of the override naming this vendor, or None.
+
+    (None, why) when two keys name it with different refs.
+    """
+    found = [(key, ref) for key, ref in overrides.items()
+             if override_matches(key, name, url)]
+    if len({ref for _, ref in found}) > 1:
+        keys = ", ".join(key for key, _ in found)
+        return None, f"{OVERRIDES_ENV}: {keys} name {name} with different refs"
+    return (found[0] if found else None), None
+
+
+def resolve_override_ref(url, ref, token):
+    """The commit `ref` names in `url`: (sha, None) or (None, why).
+
+    A 40-character lowercase hex ref is a commit: it is fetched (`git
+    fetch --depth 1 <url> <sha>` into a temporary repository) to confirm
+    the source has it. Any other ref is a tag (an annotated tag's peeled
+    commit), else a branch, as `git ls-remote` lists them. A short sha is
+    neither, so it is not found.
+    """
+    if (url, ref) in _OVERRIDE_SHAS:
+        return _OVERRIDE_SHAS[(url, ref)], None
+    env = _hv_git_env(token, url)
+    if len(ref) == 40 and set(ref) <= _SHA_DIGITS:
+        scratch = tempfile.mkdtemp(prefix="gv-override-")
+        try:
+            _git_quiet(["git", "init", "-q", scratch], env)
+            fetched = _git_quiet(["git", "-C", scratch, "fetch", "--depth",
+                                  "1", "--quiet", url, ref], env)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        if fetched.returncode != 0:
+            return None, (f"{url} has no commit {ref}: "
+                          f"{_hv_scrub(fetched.stderr, token)}")
+        sha = ref
+    else:
+        listed = _git_quiet(["git", "ls-remote", url, f"refs/tags/{ref}",
+                             f"refs/tags/{ref}^{{}}", f"refs/heads/{ref}"],
+                            env)
+        if listed.returncode != 0:
+            return None, (f"cannot list the refs of {url}: "
+                          f"{_hv_scrub(listed.stderr, token)}")
+        refs = {}
+        for line in listed.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) == 2:
+                refs[parts[1].strip()] = parts[0].strip()
+        sha = (refs.get(f"refs/tags/{ref}^{{}}")
+               or refs.get(f"refs/tags/{ref}")
+               or refs.get(f"refs/heads/{ref}"))
+        if not sha:
+            return None, (f"{url} has no tag or branch {ref} (a commit is "
+                          "named by its full 40-character sha)")
+    _OVERRIDE_SHAS[(url, ref)] = sha
+    return sha, None
+
+
+def override_version(ref):
+    """What an override records: the bare X.Y.Z for a vX.Y.Z tag, else ref."""
+    bare = ref[1:] if ref.startswith("v") else None
+    if bare and _parse_version(bare) is not None:
+        return bare
+    return ref
+
+
+def find_override(name, url, token):
+    """The override naming this vendor this run: (ref, sha), or None.
+
+    Reads GIT_DEPS_OVERRIDES (parse_overrides, override_ref) and looks the
+    ref up (resolve_override_ref): the one place both the installer and the
+    handover take an override from. (None, why) on a malformed value or a
+    ref the source does not have.
+    """
+    overrides, why = parse_overrides(os.environ.get(OVERRIDES_ENV, ""))
+    if overrides is None:
+        return None, why
+    found, why = override_ref(overrides, name, url)
+    if found is None:
+        return None, why
+    key, ref = found
+    sha, why = resolve_override_ref(url, ref, token)
+    if sha is None:
+        return None, f"{OVERRIDES_ENV}: {key}={ref}: {why}"
+    return (ref, sha), None
 
 
 if __name__ == "__main__":
