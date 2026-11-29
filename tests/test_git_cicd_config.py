@@ -22,7 +22,7 @@ def _jobs():
 def test_job_set():
     assert set(_jobs()) == {"test", "real-install", "vendor-check",
                             "version-check", "release", "update-vendored",
-                            "validate"}
+                            "remove-vendored", "validate"}
 
 
 def test_every_step_is_an_executable_file():
@@ -83,9 +83,11 @@ def test_semver_files_are_not_needs_nothing():
 
 
 def test_update_vendored_job():
+    """Started, never scheduled (gv-e1e6): the workspace's roll-out starts
+    it where a newer release exists, or a person does by hand."""
     job = _jobs()["update-vendored"]
-    assert job["on"] == ["cron"]
-    assert job["cron"] == "0 9 * * 1"
+    assert job["on"] == []
+    assert "cron" not in job
     assert job["branches"] == ["main"]
     assert job.get("manual", True) is True
     assert job["steps"] == ["ci/update-vendored.sh"]
@@ -95,6 +97,23 @@ def test_update_vendored_job():
     assert inputs["version"]["default"] == "latest"
     assert inputs["private"]["choices"] == ["false", "true"]
     assert inputs["private"]["default"] == "false"
+
+
+def test_no_job_is_scheduled():
+    for name, job in _jobs().items():
+        assert "cron" not in job.get("on", []), name
+        assert "cron" not in job, name
+
+
+def test_remove_vendored_job_is_manual_only():
+    job = _jobs()["remove-vendored"]
+    assert job["name"] == "Remove Vendored"
+    assert job["on"] == []
+    assert job.get("manual", True) is True
+    assert job["steps"] == ["ci/remove-vendored.sh"]
+    assert job["secrets"] == ["CICD_WRITE_TOKEN"]
+    assert job["inputs"] == {"vendor": {"description": "Vendor to remove",
+                                        "required": True}}
 
 
 def test_validate_job_is_manual_only():
@@ -118,6 +137,7 @@ def test_declared_secrets():
     assert jobs["update-vendored"]["secrets"] == ["CICD_WRITE_TOKEN", "VENDOR_PAT"]
     assert jobs["version-check"]["secrets"] == ["CICD_WRITE_TOKEN"]
     assert jobs["real-install"]["secrets"] == ["CICD_WRITE_TOKEN"]
+    assert jobs["remove-vendored"]["secrets"] == ["CICD_WRITE_TOKEN"]
     for name in ("test", "vendor-check", "release", "validate"):
         assert "secrets" not in jobs[name], name
     for name, job in jobs.items():
