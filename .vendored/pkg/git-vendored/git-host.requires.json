@@ -1,0 +1,17 @@
+{
+  "format": 1,
+  "tool": "git-vendored",
+  "requires": [
+    {
+      "fact": "secret.present",
+      "name": "CICD_WRITE_TOKEN",
+      "is": true,
+      "why": "in the documented setup the update job runs the install with --pr in CI, which without this token fails before changing anything, because a change request opened with the CI runner's own token starts no checks"
+    },
+    {
+      "fact": "ci.schedules_enabled",
+      "is": true,
+      "why": "in the documented setup vendor updates are found by the update job's weekly scheduled run, so with scheduled runs off no update change request is ever opened"
+    }
+  ]
+}

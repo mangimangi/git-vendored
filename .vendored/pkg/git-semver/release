@@ -28,6 +28,10 @@ per new tag. It never bumps, commits, pushes to the branch or consults the
 commit-subject rules, and refuses (non-zero) a version that the merge set
 but that is already tagged at another commit.
 
+No mode runs while a dependency override is active: with GIT_DEPS_OVERRIDES
+set to a non-empty value, release exits non-zero before it tags, pushes or
+releases anything.
+
 Only a commit on the default branch is tagged or released: every path asks
 `git-semver releasable` (or `git-semver tag`, which asks it) first and fails,
 with nothing tagged, pushed or released, for a commit that is not reachable
@@ -555,7 +559,25 @@ def handle_tag_landed(trigger):
 
 # ── Main ──────────────────────────────────────────────────────────────────
 
+OVERRIDES_VAR = "GIT_DEPS_OVERRIDES"
+
+
+def require_no_override():
+    """Exit non-zero, before anything runs, while a dependency override is active.
+
+    Every mode of release can tag or release, so none runs while
+    GIT_DEPS_OVERRIDES is set to a non-empty value (git-semver's rule; the
+    value is neither parsed nor printed).
+    """
+    if os.environ.get(OVERRIDES_VAR):
+        print(f"Error: refusing to tag or release: a dependency override is "
+              f"active ({OVERRIDES_VAR} is set); run again without "
+              f"{OVERRIDES_VAR}", file=sys.stderr)
+        sys.exit(1)
+
+
 def main():
+    require_no_override()
     if len(sys.argv) < 2:
         cmd_auto()
         return
