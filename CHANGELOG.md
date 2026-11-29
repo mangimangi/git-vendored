@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## [0.3.0] - 2026-11-29
 
 **git-vendored reads labels and overrides itself; git-deps is retired.** On 2026-11-29 the owner decided to fold labels and install-at-a-ref into git-vendored and retire git-deps (`mangimangi/git-dev`, decision "fold labels and install-at-a-ref into git-vendored, retire git-deps"). What 0.2.0 to 0.2.3 did only in a repository with git-deps installed is now unconditional, and nothing needs to be installed for it.
 
@@ -8,45 +8,7 @@
 - **Overrides, read by git-vendored.** `GIT_DEPS_OVERRIDES` (same name, same forms as git-deps 0.2.0: `<name-or-source>=<ref>` pairs, or a JSON file) is parsed by the installer. A key matches a vendor by name or source URL, with or without `git:`; a 40-hex ref is a commit, anything else a tag then a branch. A malformed value or a ref the source lacks stops the run before anything changes; a key naming no vendor of the run is said once. The manifest records the ref (the bare `X.Y.Z` for a `vX.Y.Z` tag) and the sha. `--pr` is refused while the variable is non-empty.
 - **git-deps is never run.** Neither an installed `.vendored/pkg/git-deps/git-deps` nor a `git-deps` on `PATH` is called, by the installer or the handover. A repository with git-deps installed as a vendor keeps it as an ordinary vendor (listed, updated by `all`, removable with `.vendored/remove git-deps`).
 - **A vendor is removed through a pull request.** `.vendored/check` reads the vendors registered at the base: a vendor there and not on the branch is a removal, accepted only on `chore/remove-<vendor>` (or `chore/remove-<vendor>/...`) and only when complete, as `.vendored/remove` leaves it; anywhere else, or when partial, it is a violation. `.vendored/remove` prints that branch name, keeps a file another vendor's manifest lists, and says the change goes in a pull request the repository's owner merges.
-
-## [0.2.4] - 2026-11-29
-
-### Changed
-- eval: finalization commit (uncommitted changes)
-- pearls: create defect gv-4842.9 for gv-4842.5
-- pearls: create defect gv-4842.8 for gv-4842.5
-- pearls: create defect gv-4842.7 for gv-4842.5
-- pearls: create defect gv-4842.6 for gv-4842.5
-- pearls: eval gv-4842.5
-- pearls: eval gv-4842.4
-- pearls: eval gv-4842.3
-- pearls: eval gv-4842.2
-- pearls: eval gv-4842.1
-- implement: finalization commit (uncommitted changes)
-- pearls: gv-4842.5 implemented
-- implement gv-4842.5: real-install proves native labels, overrides, the 0.2.3+git-deps upgrade and a removal
-- pearls: gv-4842.4 implemented
-- implement gv-4842.4: git-deps is never called; the handover resolves natively
-- pearls: gv-4842.2 implemented
-- implement gv-4842.2: git-vendored parses GIT_DEPS_OVERRIDES itself
-- pearls: gv-4842.3 implemented
-- pearls: gv-4842.1 implemented
-- implement gv-4842.3: a removal on chore/remove-<vendor> passes the vendor check
-- implement gv-4842.1: git-vendored reads a publisher's labels itself
-- estimate: finalization commit (uncommitted changes)
-- pearls: estimate gv-4842.5
-- pearls: estimate gv-4842.3
-- pearls: estimate gv-4842.2
-- refine: finalization commit (uncommitted changes)
-- chore: refine gv-4842 into gv-4842.1-.5
-- pearls: create issue gv-4842.5
-- pearls: create issue gv-4842.4
-- pearls: create issue gv-4842.3
-- pearls: create issue gv-4842.2
-- pearls: create issue gv-4842.1
-- create epic gv-4842: The installer reads labels and installs at a ref by itself; a removal is a path the vendor check accepts
-- chore: install git-dev v0.1.1 (#173)
-- chore: install git-vendored v0.2.3 (#172)
+- **`.vendored/remove <vendor> --pr` opens the removal's pull request itself.** From the current commit it creates `chore/remove-<vendor>`, makes one commit holding exactly the removal, pushes it to `origin` and opens a pull request into the branch it started from, prints the URL and checks that branch out again. It implies `--force`. The token rules, the push and the pull request call are `.vendored/install --pr`'s (the write token `CICD_WRITE_TOKEN`, else the deprecated `VENDOR_PAT`, sent as a header and never printed or written to `.git/config`; workflow files left out and listed when the token may not write them); the helpers are copies of install's, kept identical by a test, since each script is copied into `.vendored/` on its own. Auto-merge is never requested, whatever `automerge` says: the owner merges a removal. It refuses, with nothing changed, without a write token, with a working tree that is not clean, a detached `HEAD`, a removal branch that exists (here or on `origin`) or `GIT_DEPS_OVERRIDES` set; a failed push or pull request call checks the starting branch out again as it was. Without `--pr` nothing changes. The README shows a manual git-cicd job (`vendor` input, `CICD_WRITE_TOKEN` secret) that runs it, and the `real-install` job's `remove` case runs it against a scratch origin with `gh` stubbed.
 
 ## [0.2.3] - 2026-11-29
 

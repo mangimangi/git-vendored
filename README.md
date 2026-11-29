@@ -199,7 +199,15 @@ python3 .vendored/remove my-vendor
 
 This uses the manifest to cleanly remove all vendor files (except a file another vendor's manifest also lists, which it keeps), delete the manifest, and remove the config entry. A manifest is required — the command will error if none exists (re-install the vendor first to generate one).
 
-Remove a vendor through a pull request from a branch named `chore/remove-<vendor>`:
+Remove a vendor through a pull request from a branch named `chore/remove-<vendor>`. `--pr` does all of it:
+
+```bash
+CICD_WRITE_TOKEN=<token> python3 .vendored/remove my-vendor --pr
+```
+
+From the current commit it creates `chore/remove-my-vendor`, makes one commit holding exactly the removal, pushes the branch to `origin` and opens a pull request into the branch it started from, prints the pull request's URL, and checks the starting branch out again. It implies `--force` (no prompt). The token rules, the push and the pull request call are those of `.vendored/install --pr`: the write token (`CICD_WRITE_TOKEN`, else the deprecated `VENDOR_PAT`) pushes the branch (sent as an HTTP header for `origin`, never printed or written to `.git/config`) and opens the pull request, so its checks run; workflow files the vendor's manifest lists are removed in the same commit, and if the token may not write workflows the push is retried without them and the pull request lists them, as install does. The pull request says what was removed (the vendor, its version and commit as recorded, the number of files) and that the vendor check accepts it on this branch. **Auto-merge is never requested**, whatever the vendor's `automerge` says: the repository's owner merges a removal.
+
+`--pr` refuses, with nothing changed, when the vendor is not installed or has no manifest, the working tree is not clean, `HEAD` is not on a branch, `chore/remove-<vendor>` exists already (here or on `origin`), there is no write token, or `GIT_DEPS_OVERRIDES` is set. If the push or the pull request call fails, the starting branch is checked out again with the working tree as it was, and the failure is printed. Without `--pr` the command only changes the working tree; commit that on `chore/remove-<vendor>` by hand:
 
 ```bash
 git checkout -b chore/remove-my-vendor
@@ -208,6 +216,32 @@ git add -A
 git commit -m "chore: remove my-vendor"
 git push -u origin chore/remove-my-vendor   # then open the pull request
 ```
+
+So that nobody pushes a removal branch by hand, give the repository a manual git-cicd job for it. In `.vendored/configs/git-cicd.json`:
+
+```json
+"remove-vendor": {
+  "name": "Remove Vendor",
+  "on": [],
+  "branches": ["main"],
+  "inputs": {
+    "vendor": {"description": "Vendor to remove", "required": true}
+  },
+  "secrets": ["CICD_WRITE_TOKEN"],
+  "steps": ["ci/remove-vendor.sh"]
+}
+```
+
+and the step, a script the repository owns (`ci/remove-vendor.sh`, executable):
+
+```bash
+#!/bin/bash
+# Propose the removal of one vendor in a pull request into this branch.
+set -euo pipefail
+exec python3 .vendored/remove "${CICD_INPUT_VENDOR:?the vendor input is required}" --pr
+```
+
+Run `.vendored/pkg/git-cicd/git-cicd generate` and commit the workflows it writes. Then: Actions tab -> **Manual** workflow -> Run workflow, job `remove-vendor`, `vendor=my-vendor`, on the branch the removal goes into. The job opens the pull request; the repository's owner reviews and merges it.
 
 The vendor check (`.vendored/check`) reads the vendors registered at the pull request's base. A vendor registered there and not on the branch is a removal, and it passes only on `chore/remove-<vendor>` (or `chore/remove-<vendor>/...`; `chore/remove-git` does not excuse `git-deps`) and only when complete, as `.vendored/remove` leaves it: every file the vendor's manifest listed at the base is deleted (a file another vendor's manifest also lists stays, unchanged: `.vendored/remove` keeps it), its `.vendored/manifests/<vendor>.*` files are deleted and its config entry is gone. A file of that vendor modified instead of removed, anything the removal left, and a protected change to another vendor are violations on that branch; on any other branch the removal itself is. The repository's owner merges the pull request; nothing merges a removal by itself.
 
