@@ -1,7 +1,10 @@
 #!/usr/bin/env python3
 """Vendor removal command.
 
-Removes a vendored tool by deleting its files and config entry.
+Removes a vendored tool by deleting its files and config entry. Commit
+the result on a branch named chore/remove-<vendor>, where .vendored/check
+accepts a complete removal, and open a pull request the repository's
+owner merges.
 
 Requires a manifest at .vendored/manifests/<vendor>.files for exact file
 tracking. Errors if no manifest exists — pattern-based removal is too risky.
@@ -22,6 +25,10 @@ import sys
 CONFIG_PATH = ".vendored/config.json"
 CONFIGS_DIR = ".vendored/configs"
 MANIFESTS_DIR = ".vendored/manifests"
+
+# The branch on which .vendored/check accepts a vendor's removal is
+# chore/remove-<vendor>. Keep in sync with templates/check.
+REMOVE_BRANCH_PREFIX = "chore/remove-"
 
 
 def _read_registry(vendor_name):
@@ -149,10 +156,22 @@ def check_reverse_deps(vendor_name):
     return dependents
 
 
+def get_shared_files(vendor_name):
+    """Files another vendor's manifest (.vendored/manifests/*.files) lists."""
+    shared = set()
+    if not os.path.isdir(MANIFESTS_DIR):
+        return shared
+    for filename in os.listdir(MANIFESTS_DIR):
+        if filename.endswith(".files") and filename[:-6] != vendor_name:
+            shared.update(read_manifest(filename[:-6]))
+    return shared
+
+
 def get_files_to_remove(vendor_name):
     """Determine which files to remove for a vendor.
 
-    Requires a manifest. Returns list of files to delete.
+    Requires a manifest. Returns list of files to delete: a file another
+    vendor's manifest lists too is kept (see get_shared_files).
     Exits with error if no manifest exists.
     """
     manifest_files = read_manifest(vendor_name)
@@ -172,7 +191,9 @@ def get_files_to_remove(vendor_name):
         os.path.join(MANIFESTS_DIR, f"{vendor_name}.schema"),
         os.path.join(MANIFESTS_DIR, f"{vendor_name}.registry"),
     ]
-    return manifest_files + [f for f in extra if os.path.isfile(f)]
+    shared = get_shared_files(vendor_name)
+    return ([f for f in manifest_files if f not in shared]
+            + [f for f in extra if os.path.isfile(f)])
 
 
 def remove_files(files):
@@ -246,6 +267,11 @@ def main():
     for f in files:
         exists = os.path.isfile(f)
         print(f"  {'  ' if exists else '? '}{f}")
+    kept = sorted(set(read_manifest(args.vendor)) & get_shared_files(args.vendor))
+    if kept:
+        print("Kept (another vendor's manifest lists them):")
+        for f in kept:
+            print(f"    {f}")
 
     if not args.force:
         try:
@@ -265,6 +291,9 @@ def main():
     save_config(config, removed=[args.vendor])
 
     print(f"\nRemoved vendor: {args.vendor} ({removed} files deleted)")
+    print(f"Commit this on a branch named {REMOVE_BRANCH_PREFIX}{args.vendor}: "
+          f"the vendor check accepts the removal there.")
+    print("The change goes in a pull request the repository's owner merges.")
 
 
 if __name__ == "__main__":

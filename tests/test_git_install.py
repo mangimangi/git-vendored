@@ -189,7 +189,9 @@ class TestInstallFromGit:
         assert (manifests / "tool.commit").read_text() == c2 + "\n"
         assert (adopter / ".vendored/pkg/tool/tool.sh").read_text() == "echo two\n"
         assert json.loads((manifests / "tool.schema").read_text())["v"] == 2
-        assert len(made) == 2
+        # Each run: one checkout of the vendor, one scratch to read its
+        # labels file; every one removed.
+        assert len(made) == 4
         assert not any(os.path.exists(p) for p in made)
 
     def test_deps_and_schema_read_at_the_tag(self, vendor_repo, adopter,

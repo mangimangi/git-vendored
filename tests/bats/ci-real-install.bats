@@ -4,8 +4,8 @@
 # reaches the network, nothing is installed). Checks the commands and pins,
 # the anonymous and token runs, the copied extraheader, cleanup of the
 # scratch, failures, that a sentinel token never reaches the output, and the
-# six cases (absent, present, override, upgrade, first, unreadable) with their
-# failures.
+# eight cases (install, labelled, override, legacy, remove, upgrade, first,
+# unreadable) with their failures.
 
 load ci-helpers
 
@@ -37,6 +37,12 @@ if [ "$1" = "-C" ] && [ "$3 $4 $5" = "config --local --add" ]; then
 fi
 echo "git $*" >> "$STUB_LOG"
 case "$*" in
+    "-C .git/gv-labels fetch -q --depth 1 https://github.com/mangimangi/git-vendored.git HEAD")
+        exit "${STUB_LABELS_FETCH_STATUS:-0}" ;;
+    "-C .git/gv-labels show FETCH_HEAD:git-deps.labels.json")
+        [ -n "${STUB_NO_LABELS_FILE:-}" ] && exit 128
+        printf '%s\n' "$STUB_LABELS"
+        exit 0 ;;
     "init -q .") mkdir -p .git ;;
     "rev-parse HEAD") echo "install-commit-sha" ;;
     "status --porcelain") [ -e .changed ] && echo " M changed" ;;
@@ -108,12 +114,32 @@ case "$1" in
                 exit 0 ;;
             "all  ")
                 echo "all overrides=${GIT_DEPS_OVERRIDES:-}" >> "$STUB_LOG"
+                # An installer that still runs git-deps (the tripwire, once
+                # planted, records it).
+                [ -n "${STUB_RUNS_GIT_DEPS:-}" ] && [ -x .vendored/pkg/git-deps/git-deps ] \
+                    && .vendored/pkg/git-deps/git-deps resolve 2>/dev/null
                 [ -n "${STUB_ALL_FAIL:-}" ] && exit 4
                 m=.vendored/manifests/git-vendored
                 if [ -n "${GIT_DEPS_OVERRIDES:-}" ]; then
                     # The released installer hands over to the commit under
                     # test, which installs itself.
                     sha="${GIT_DEPS_OVERRIDES##*=}"
+                    if [ "$(cat "$m.version" 2>/dev/null)" = "$sha" ] \
+                        && [ "$(cat "$m.commit" 2>/dev/null)" = "$sha" ]; then
+                        # Already at the override (output_results in
+                        # templates/install): skipped, and results= lists
+                        # only the vendors the run changed.
+                        [ -n "${STUB_NOOP_SILENT:-}" ] \
+                            || echo "git-vendored: already at override $sha ($sha), skipping"
+                        if [ -n "${STUB_NOOP_REPORTS:-}" ]; then
+                            echo "results=[{\"vendor\": \"git-vendored\", \"new_version\": \"$sha\", \"changed\": true}]"
+                            echo "changed_count=1"
+                        else
+                            echo "results=[]"
+                            echo "changed_count=0"
+                        fi
+                        exit 0
+                    fi
                     echo "::warning::git-vendored: handing over to override $sha ($sha), not a release; labels not consulted"
                     if [ -f .vendored/manifests/no-such-vendor.registry ]; then
                         # The unreadable case: the others update, the run
@@ -148,7 +174,7 @@ case "$1" in
                 echo "results=[{\"vendor\": \"git-semver\", \"new_version\": \"0.5.0\"}, {\"vendor\": \"git-vendored\", \"new_version\": \"${STUB_FIRST_REPORTED:-$newest}\", \"changed\": true}]"
                 exit 0 ;;
         esac
-        [ -z "${STUB_NO_NOTE:-}" ] && echo "::warning::git-deps not found (x): labels were not consulted; resolving versions from tags alone"
+        [ -n "${STUB_NOTE:-}" ] && echo "::warning::git-deps not found (x): labels were not consulted; resolving versions from tags alone"
         version="$4"
         [ "$version" = "${STUB_FAIL_VERSION:-}" ] && exit 5
         mkdir -p .vendored/manifests .vendored/pkg/git-semver
@@ -173,12 +199,25 @@ case "$1" in
         ;;
     .vendored/check)
         echo "check branch=$CICD_SOURCE_BRANCH head=$GITHUB_HEAD_REF" >> "$STUB_LOG"
+        if [ "$CICD_SOURCE_BRANCH" = chore/not-a-removal ]; then
+            exit "${STUB_OTHER_BRANCH_STATUS:-1}"
+        fi
         exit "${STUB_CHECK_STATUS:-0}"
+        ;;
+    .vendored/remove)
+        echo "remove $2 $3" >> "$STUB_LOG"
+        [ -n "${STUB_REMOVE_FAIL:-}" ] && exit 3
+        [ -n "${STUB_REMOVE_KEEPS:-}" ] || rm -f ".vendored/manifests/$2."*
+        [ -n "${STUB_REMOVE_SILENT:-}" ] || \
+            echo "Commit this on a branch named chore/remove-$2: the vendor check accepts the removal there."
         ;;
 esac
 exit 0
 STUB
     chmod +x "$BIN/git" "$BIN/python3"
+    # git-vendored's labels as the stub's default branch has them: the
+    # newest release labelled, so latest is the one before it.
+    export STUB_LABELS='{"format": 1, "versions": {"v0.2.0": [{"name": "defect"}], "v0.1.0": [{"name": "slow"}]}}'
     export HEAD_SHA="0123456789abcdef0123456789abcdef01234567"
     export CHECKOUT_SHA="fedcba9876543210fedcba9876543210fedcba98"
     export CHECKOUT_DIR="$WORK"
@@ -203,11 +242,11 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "python3 [.vendored/check] [--base] [install-commit-sha]"
     logged "check branch=chore/install-git-semver head=chore/install-git-semver"
     logged "git init -q ."
-    [ "$(count 'python3 [.vendored/install]')" -eq 16 ]
+    [ "$(count 'python3 [.vendored/install]')" -eq 21 ]
     ! logged "gh_token=$SENTINEL"
-    [ "$(count 'gh_token=<unset> others=')" -eq 26 ]
-    [ "$(count 'commit -q -m')" -eq 14 ]
-    [ "$(count 'install.sh [7.8.9]')" -eq 3 ]
+    [ "$(count 'gh_token=<unset> others=')" -eq 36 ]
+    [ "$(count 'commit -q -m')" -eq 18 ]
+    [ "$(count 'install.sh [7.8.9]')" -eq 4 ]
     no_scratch_left
 }
 
@@ -220,10 +259,10 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     [[ "$output" != *"anonymous run only"* ]]
     [[ "$output" != *"$SENTINEL"* ]]
     [[ "$output" != *outer* ]]
-    [ "$(count 'gh_token=<unset> others=')" -eq 26 ]
-    [ "$(count "gh_token=$SENTINEL others=")" -eq 26 ]
+    [ "$(count 'gh_token=<unset> others=')" -eq 36 ]
+    [ "$(count "gh_token=$SENTINEL others=")" -eq 36 ]
     ! logged "others=outer"
-    [ "$(count 'install.sh [7.8.9]')" -eq 6 ]
+    [ "$(count 'install.sh [7.8.9]')" -eq 8 ]
     no_scratch_left
 }
 
@@ -231,14 +270,14 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     run_step CICD_WRITE_TOKEN=
     [ "$status" -eq 0 ]
     [[ "$output" == *"anonymous run only"* ]]
-    [ "$(count 'install.sh [7.8.9]')" -eq 3 ]
+    [ "$(count 'install.sh [7.8.9]')" -eq 4 ]
 }
 
 @test "the checkout's extraheader is copied into the scratch, its value never printed" {
     run_step CICD_WRITE_TOKEN="$SENTINEL"
     [ "$status" -eq 0 ]
     logged "git -C $WORK get-regexp"
-    [ "$(wc -l < "$STUB_GIT_CONFIG")" -eq 12 ]
+    [ "$(wc -l < "$STUB_GIT_CONFIG")" -eq 16 ]
     while IFS=$'\t' read -r dir key value; do
         [[ "$dir" == "$WORK/.real-install."* ]]
         [ "$key" = "http.https://github.com/.extraheader" ]
@@ -259,7 +298,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     run_step STUB_FAIL_VERSION=0.1.2 CICD_WRITE_TOKEN="$SENTINEL"
     [ "$status" -eq 1 ]
     [[ "$output" == *"::error::real-install: install of mangimangi/git-semver 0.1.2 failed"* ]]
-    [[ "$output" == *"::error::real-install: anonymous run, case absent, failed (exit 1)"* ]]
+    [[ "$output" == *"::error::real-install: anonymous run, case install, failed (exit 1)"* ]]
     ! logged "[git-semver] [--version] [0.2.0]"
     [ "$(count 'install.sh [7.8.9]')" -eq 1 ]
     [[ "$output" != *"$SENTINEL"* ]]
@@ -269,7 +308,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
 @test "a failing update fails the step" {
     run_step STUB_FAIL_VERSION=0.2.0
     [ "$status" -eq 1 ]
-    [[ "$output" == *"anonymous run, case absent, failed"* ]]
+    [[ "$output" == *"anonymous run, case install, failed"* ]]
     ! logged "[.vendored/check]"
     no_scratch_left
 }
@@ -297,63 +336,77 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
 @test "a failing .vendored/check fails the step" {
     run_step STUB_CHECK_STATUS=1
     [ "$status" -eq 1 ]
-    [[ "$output" == *"anonymous run, case absent, failed (exit 1)"* ]]
+    [[ "$output" == *"anonymous run, case install, failed (exit 1)"* ]]
     no_scratch_left
 }
 
-# ── the git-deps cases ────────────────────────────────────────────────────
+# ── labels and overrides, with no git-deps ────────────────────────────────
 
-@test "absent: the install says labels were not consulted, else the step fails" {
+@test "install: nothing says labels were not consulted, else the step fails" {
     run_step
     [ "$status" -eq 0 ]
-    [[ "$output" == *"labels were not consulted"* ]]
-    run_step STUB_NO_NOTE=1
+    [[ "$output" != *"labels were not consulted"* ]]
+    [[ "$output" == *"anonymous run, case install, passed"* ]]
+    run_step STUB_NOTE=1
     [ "$status" -eq 1 ]
-    [[ "$output" == *"expected in the output: labels were not consulted"* ]]
+    [[ "$output" == *"not expected in the output: labels were not consulted"* ]]
     no_scratch_left
 }
 
-@test "present: git-deps 0.2.0 installed, 0.0.33 refused, latest is git-deps's answer" {
+@test "labelled: 0.0.33 refused with no git-deps; latest is what tags and labels give" {
     run_step
     [ "$status" -eq 0 ]
-    logged "python3 [.vendored/install] [mangimangi/git-deps] [--version] [0.2.0]"
     logged "python3 [.vendored/install] [git-vendored] [--version] [0.0.33]"
     logged "python3 [.vendored/install] [git-vendored] cwd="
-    logged "git-deps resolve --source git:https://github.com/mangimangi/git-vendored.git --json"
+    logged "git init -q .git/gv-labels"
+    logged "git -C .git/gv-labels fetch -q --depth 1 https://github.com/mangimangi/git-vendored.git HEAD"
+    logged "git -C .git/gv-labels show FETCH_HEAD:git-deps.labels.json"
+    ! logged "git-deps resolve"
     [[ "$output" == *"git-vendored 0.0.33 refused, nothing changed"* ]]
     [[ "$output" == *"latest git-vendored is 0.1.0, past the labelled history"* ]]
-    [[ "$output" == *"anonymous run, case present, passed"* ]]
+    [[ "$output" == *"anonymous run, case labelled, passed"* ]]
 }
 
-@test "present: a failing git-deps install fails the step" {
-    run_step STUB_GD_FAIL=1
-    [ "$status" -eq 1 ]
-    [[ "$output" == *"case present, failed (exit 6)"* ]]
-    no_scratch_left
-}
-
-@test "present: 0.0.33 not refused fails the step" {
+@test "labelled: 0.0.33 not refused fails the step" {
     run_step STUB_NOT_REFUSED=1
     [ "$status" -eq 1 ]
     [[ "$output" == *"git-vendored 0.0.33 (labelled) was not refused"* ]]
 }
 
-@test "present: a refusal that changes the tree fails the step" {
+@test "labelled: a refusal that changes the tree fails the step" {
     run_step STUB_REFUSAL_CHANGES=1
     [ "$status" -eq 1 ]
     [[ "$output" == *"the refused install changed the working tree"* ]]
 }
 
-@test "present: latest installing a labelled version fails the step" {
-    run_step STUB_GV_INSTALLS=0.0.32 STUB_GD_LATEST=0.0.32
+@test "labelled: latest installing a labelled version fails the step" {
+    run_step STUB_GV_INSTALLS=0.0.32
     [ "$status" -eq 1 ]
     [[ "$output" == *"latest installed the labelled git-vendored 0.0.32"* ]]
 }
 
-@test "present: latest other than git-deps's answer fails the step" {
-    run_step STUB_GV_INSTALLS=0.1.0 STUB_GD_LATEST=0.2.0
+@test "labelled: latest other than the tags and labels give fails the step" {
+    run_step STUB_GV_INSTALLS=0.2.0
     [ "$status" -eq 1 ]
-    [[ "$output" == *"git-vendored is at 0.1.0, git-deps resolves 0.2.0"* ]]
+    [[ "$output" == *"git-vendored is at 0.2.0, its tags and labels give 0.1.0"* ]]
+}
+
+@test "labelled: with no labels file, latest is the newest release" {
+    run_step STUB_NO_LABELS_FILE=1 STUB_GV_INSTALLS=0.2.0
+    [[ "$output" == *"latest git-vendored is 0.2.0, past the labelled history"* ]]
+}
+
+@test "labelled: every release labelled fails the step" {
+    run_step STUB_LABELS='{"format": 1, "versions": {"v0.2.0": [{"name": "eol"}], "v0.1.0": [{"name": "defect"}], "v0.0.9": [{"name": "defect"}]}}'
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"no release of https://github.com/mangimangi/git-vendored.git is free of labels"* ]]
+}
+
+@test "labelled: the labels cannot be fetched fails the step" {
+    run_step STUB_LABELS_FETCH_STATUS=128
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"cannot fetch the default branch of https://github.com/mangimangi/git-vendored.git"* ]]
+    no_scratch_left
 }
 
 @test "override: --pr refused, then installed at the head of main's sha" {
@@ -365,7 +418,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "overrides=https://github.com/mangimangi/git-vendored.git=$HEAD_SHA"
     [[ "$output" == *"git-vendored installed at override $HEAD_SHA"* ]]
     [[ "$output" == *"anonymous run, case override, passed"* ]]
-    # The override is never set for the other cases' installs.
+    # The override is never set for the other cases' single installs.
     ! grep -F "[.vendored/install]" "$STUB_LOG" | grep -qF "overrides=" || false
 }
 
@@ -388,6 +441,103 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     no_scratch_left
 }
 
+# ── a repository on 0.2.3 with git-deps ───────────────────────────────────
+
+@test "legacy: 0.2.3 and git-deps 0.2.0 upgraded to the commit under test; git-deps never run" {
+    run_step
+    [ "$status" -eq 0 ]
+    logged "git clone -q --depth 1 --branch v0.2.3 -c advice.detachedHead=false https://github.com/mangimangi/git-vendored.git .git/gv-release"
+    logged "register handover=0.2.3 version=0.2.3"
+    logged "python3 [.vendored/install] [mangimangi/git-deps] [--version] [0.2.0]"
+    [[ "$output" == *"git-vendored 0.2.3 with git-deps 0.2.0 upgraded to $CHECKOUT_SHA"* ]]
+    [[ "$output" == *"the upgraded installer installed again and never ran git-deps"* ]]
+    [[ "$output" == *"anonymous run, case legacy, passed"* ]]
+}
+
+@test "legacy: the second all finds git-vendored at the override and reports nothing for it" {
+    run_step
+    [ "$status" -eq 0 ]
+    [ "$(grep -c "all overrides=https://github.com/mangimangi/git-vendored.git=$CHECKOUT_SHA" "$STUB_LOG")" -ge 2 ]
+    [[ "$output" == *"the upgraded installer installed again and never ran git-deps"* ]]
+}
+
+@test "legacy: a second all that skips git-vendored without saying so fails the step" {
+    run_step STUB_NOOP_SILENT=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"expected in the output: git-vendored: already at override $CHECKOUT_SHA ($CHECKOUT_SHA), skipping"* ]]
+    [[ "$output" == *"case legacy, failed"* ]]
+}
+
+@test "legacy: a second all that reports an unchanged git-vendored fails the step" {
+    run_step STUB_NOOP_REPORTS=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"git-vendored was reported at '$CHECKOUT_SHA' by an update that found it current"* ]]
+}
+
+@test "legacy: an installer that runs git-deps fails the step" {
+    run_step STUB_RUNS_GIT_DEPS=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"the upgraded installer ran git-deps: "* ]]
+    [[ "$output" == *"case legacy, failed"* ]]
+    no_scratch_left
+}
+
+@test "legacy: a failing git-deps install fails the step" {
+    run_step STUB_GD_FAIL=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"case legacy, failed (exit 6)"* ]]
+    no_scratch_left
+}
+
+@test "legacy: the upgrade not reaching the commit under test fails the step" {
+    run_step STUB_UPGRADE_RECORDS=0.2.3
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"git-vendored is at '0.2.3', expected $CHECKOUT_SHA"* ]]
+}
+
+# ── a removal through the vendor check ────────────────────────────────────
+
+@test "remove: removed on chore/remove-git-semver, the check passes there and fails elsewhere" {
+    run_step
+    [ "$status" -eq 0 ]
+    logged "git checkout -q -b chore/remove-git-semver"
+    logged "python3 [.vendored/remove] [git-semver] [--force]"
+    logged "check branch=chore/remove-git-semver head=chore/remove-git-semver"
+    logged "check branch=chore/not-a-removal head=chore/not-a-removal"
+    [[ "$output" == *"git-semver removed on chore/remove-git-semver, the vendor check passed there and only there"* ]]
+    [[ "$output" == *"anonymous run, case remove, passed"* ]]
+}
+
+@test "remove: a failing remove fails the step" {
+    run_step STUB_REMOVE_FAIL=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *".vendored/remove git-semver failed"* ]]
+}
+
+@test "remove: no branch named by remove fails the step" {
+    run_step STUB_REMOVE_SILENT=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"expected in the output: chore/remove-git-semver"* ]]
+}
+
+@test "remove: a manifest left behind fails the step" {
+    run_step STUB_REMOVE_KEEPS=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"git-semver's manifest is still there after its removal"* ]]
+}
+
+@test "remove: the check failing on the removal branch fails the step" {
+    run_step STUB_CHECK_STATUS=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"failed (exit 1)"* ]]
+}
+
+@test "remove: the check passing on another branch fails the step" {
+    run_step STUB_OTHER_BRANCH_STATUS=0
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"the removal of git-semver passed the vendor check on another branch"* ]]
+}
+
 # ── from an installed release (gv-27ec) ───────────────────────────────────
 
 @test "upgrade: the newest release, registered, hands over to the commit under test" {
@@ -400,41 +550,42 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "all overrides=https://github.com/mangimangi/git-vendored.git=$CHECKOUT_SHA"
     [[ "$output" == *"all from registered git-vendored 0.2.0 ended at $CHECKOUT_SHA"* ]]
     [[ "$output" == *"anonymous run, case upgrade, passed"* ]]
-    # The override is set for that run and the unreadable case's only.
-    [ "$(grep -c "^all overrides=https" "$STUB_LOG")" -eq 2 ]
+    # The override is set for that run, the unreadable case's and the
+    # legacy case's two.
+    [ "$(grep -c "^all overrides=https" "$STUB_LOG")" -eq 4 ]
     [ "$(grep -cx "all overrides=" "$STUB_LOG")" -eq 1 ]
 }
 
 @test "upgrade: the newest release is the highest v<X.Y.Z> tag" {
-    run_step STUB_NEWEST=0.12.3
+    run_step STUB_NEWEST=0.12.3 STUB_GV_INSTALLS=0.12.3
     [ "$status" -eq 0 ]
     logged "release install.sh [0.12.3]"
     logged "register handover=0.12.3 version=0.12.3"
 }
 
-@test "upgrade: no release tags fails the step" {
+@test "no release tags fails the step (labelled, the first case to read them)" {
     run_step STUB_NO_TAGS=1
     [ "$status" -eq 1 ]
-    [[ "$output" == *"cannot read the releases of https://github.com/mangimangi/git-vendored.git"* ]]
+    [[ "$output" == *"no release of https://github.com/mangimangi/git-vendored.git is free of labels"* ]]
     no_scratch_left
 }
 
-@test "upgrade: a failing clone of the release fails the step" {
+@test "a failing clone of a release fails the step (legacy, the first case to clone)" {
     run_step STUB_CLONE_FAIL=1
     [ "$status" -eq 1 ]
-    [[ "$output" == *"cannot clone git-vendored v0.2.0"* ]]
+    [[ "$output" == *"cannot clone git-vendored v0.2.3"* ]]
 }
 
-@test "upgrade: a release that does not register itself fails the step" {
+@test "a release that does not register itself fails the step" {
     run_step STUB_NO_REGISTER=1
     [ "$status" -eq 1 ]
-    [[ "$output" == *"git-vendored 0.2.0 did not register itself"* ]]
+    [[ "$output" == *"git-vendored 0.2.3 did not register itself"* ]]
 }
 
-@test "upgrade: a failing all fails the step" {
+@test "a failing all fails the step (legacy, the first case to run all)" {
     run_step STUB_ALL_FAIL=1
     [ "$status" -eq 1 ]
-    [[ "$output" == *"all from git-vendored 0.2.0 to $CHECKOUT_SHA failed"* ]]
+    [[ "$output" == *"all from git-vendored 0.2.3 with git-deps to $CHECKOUT_SHA failed"* ]]
 }
 
 @test "upgrade: git-vendored left at another version fails the step" {
@@ -471,7 +622,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
 }
 
 @test "first: a fixed newest release must be reached" {
-    run_step STUB_NEWEST=0.2.1
+    run_step STUB_NEWEST=0.2.1 STUB_GV_INSTALLS=0.2.1
     [ "$status" -eq 0 ]
     logged "ls-remote --tags https://github.com/mangimangi/git-vendored.git refs/tags/v0.2.1^{} refs/tags/v0.2.1"
     [[ "$output" == *"all from registered git-vendored 0.1.0 ended at 0.2.1"* ]]
@@ -479,7 +630,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
 }
 
 @test "first: a fixed newest release reported at another version fails the step" {
-    run_step STUB_NEWEST=0.2.1 STUB_FIRST_REPORTED=0.1.0
+    run_step STUB_NEWEST=0.2.1 STUB_GV_INSTALLS=0.2.1 STUB_FIRST_REPORTED=0.1.0
     [ "$status" -eq 1 ]
     [[ "$output" == *"git-vendored was reported at '0.1.0', its manifest says 0.2.1"* ]]
 }
@@ -490,7 +641,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "python3 [.vendored/install] [mangimangi/git-semver] [--version] [0.1.2]"
     [[ "$output" == *"all went past the unreadable no-such-vendor: git-semver 0.5.0 and git-vendored $CHECKOUT_SHA installed"* ]]
     [[ "$output" == *"anonymous run, case unreadable, passed"* ]]
-    [ "$(grep -c "^all overrides=https" "$STUB_LOG")" -eq 2 ]
+    [ "$(grep -c "^all overrides=https" "$STUB_LOG")" -eq 4 ]
 }
 
 @test "unreadable: all exiting 0 fails the step" {

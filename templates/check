@@ -6,6 +6,19 @@ protected vendor files. Skips checking when the PR branch matches a vendor's
 install_branch prefix, or is the installer's multi-vendor branch
 (chore/install-vendors).
 
+The vendor set is read from the base ref too. A vendor registered at the
+base and not at the head is a removal. It is accepted only on its removal
+branch, chore/remove-<vendor> (or chore/remove-<vendor>/...; a bare prefix
+such as chore/remove-git does not excuse git-deps), and only when it is
+complete, as `.vendored/remove <vendor>` leaves it: every file the
+vendor's manifest listed at the base is deleted, or unchanged because
+another vendor's manifest at the head lists it too; its
+.vendored/manifests/<vendor>.* files are deleted; and its config entry
+(.vendored/configs/<vendor>.json, or its entry in config.json) is gone.
+The removed vendor is read from the base ref. A protected file of that
+vendor modified instead of removed, or anything the removal left, is a
+violation there; on any other branch the removal's protected changes are.
+
 Usage:
     python3 .vendored/check [--base <ref>]
     python3 .vendored/check --staged
@@ -52,19 +65,71 @@ MANIFESTS_DIR_PATH = ".vendored/manifests"
 MULTI_VENDOR_INSTALL_BRANCH = "chore/install-vendors"
 
 
-def _read_registry(vendor_name):
+# Branch on which `.vendored/remove <vendor>` is committed: the check
+# accepts that vendor's complete removal there (and on <branch>/...).
+# Keep in sync with templates/remove.
+REMOVE_BRANCH_PREFIX = "chore/remove-"
+
+
+def removal_branch(vendor_name):
+    """The branch name on which the check accepts this vendor's removal."""
+    return f"{REMOVE_BRANCH_PREFIX}{vendor_name}"
+
+
+def is_removal_branch(branch, vendor_name):
+    """True when branch is chore/remove-<vendor> or chore/remove-<vendor>/...
+
+    A bare prefix match is not enough: chore/remove-git must not excuse
+    the removal of git-deps.
+    """
+    name = removal_branch(vendor_name)
+    return branch == name or branch.startswith(name + "/")
+
+
+def _read_text(path, ref=None):
+    """Contents of path: from disk when ref is None, else `git show ref:path`.
+
+    A ref of "" reads the index (`git show :path`). Returns None when the
+    file does not exist there (or the ref cannot be read).
+    """
+    if ref is None:
+        if not os.path.isfile(path):
+            return None
+        with open(path) as f:
+            return f.read()
+    result = subprocess.run(
+        ["git", "show", f"{ref}:{path}"], capture_output=True, text=True
+    )
+    return result.stdout if result.returncode == 0 else None
+
+
+def _list_dir(path, ref=None):
+    """Names of the entries of directory path, on disk or at ref."""
+    if ref is None:
+        return os.listdir(path) if os.path.isdir(path) else []
+    result = subprocess.run(
+        ["git", "ls-tree", "--name-only", f"{ref}:{path}"],
+        capture_output=True, text=True
+    )
+    if result.returncode != 0:
+        return []
+    return [f for f in result.stdout.split("\n") if f]
+
+
+def _read_registry(vendor_name, ref=None):
     """Read vendor registry from .vendored/manifests/<vendor>.registry.
 
-    Returns parsed dict or None if no .registry file exists.
+    Read from disk, or at ref when one is given. Returns parsed dict or
+    None if no .registry file exists.
     """
     registry_path = os.path.join(MANIFESTS_DIR_PATH, f"{vendor_name}.registry")
-    if not os.path.isfile(registry_path):
+    text = _read_text(registry_path, ref)
+    if text is None:
         return None
-    with open(registry_path) as f:
-        return json.load(f)
+    return json.loads(text)
 
 
-def _extract_vendor_registry(raw, vendor_name=None):
+def _extract_vendor_registry(raw, vendor_name=None, ref=None):
     """Extract registry fields from a per-vendor config file's contents.
 
     A file under .vendored/configs/ is a vendor only when a registry says
@@ -74,7 +139,7 @@ def _extract_vendor_registry(raw, vendor_name=None):
     own configuration (for example a tool's job config in its own repo).
     """
     if vendor_name:
-        registry = _read_registry(vendor_name)
+        registry = _read_registry(vendor_name, ref)
         if registry is not None:
             return registry
     if "_vendor" in raw:
@@ -84,8 +149,8 @@ def _extract_vendor_registry(raw, vendor_name=None):
     return None
 
 
-def load_config(config_path=".vendored/config.json"):
-    """Load and return the vendored config.
+def read_config(config_path=".vendored/config.json", ref=None):
+    """Read the vendored config from disk, or at ref; None when there is none.
 
     Scans .vendored/configs/ for per-vendor <vendor>.json files first.
     Falls back to monolithic config.json if configs/ dir doesn't exist
@@ -95,26 +160,34 @@ def load_config(config_path=".vendored/config.json"):
     when available, falling back to _vendor key in the config file.
     """
     # Try per-vendor configs first
-    if os.path.isdir(CONFIGS_DIR):
-        json_files = [f for f in os.listdir(CONFIGS_DIR) if f.endswith(".json")]
-        if json_files:
-            vendors = {}
-            for filename in sorted(json_files):
-                vendor_name = filename[:-5]  # strip .json
-                filepath = os.path.join(CONFIGS_DIR, filename)
-                with open(filepath) as f:
-                    raw = json.load(f)
-                registry = _extract_vendor_registry(raw, vendor_name)
-                if registry is not None:
-                    vendors[vendor_name] = registry
-            return {"vendors": vendors}
+    json_files = [f for f in _list_dir(CONFIGS_DIR, ref) if f.endswith(".json")]
+    if json_files:
+        vendors = {}
+        for filename in sorted(json_files):
+            vendor_name = filename[:-5]  # strip .json
+            raw = json.loads(_read_text(os.path.join(CONFIGS_DIR, filename), ref))
+            registry = _extract_vendor_registry(raw, vendor_name, ref)
+            if registry is not None:
+                vendors[vendor_name] = registry
+        return {"vendors": vendors}
 
     # Fallback to monolithic config.json
-    if not os.path.isfile(config_path):
+    text = _read_text(config_path, ref)
+    if text is None:
+        return None
+    return json.loads(text)
+
+
+def load_config(config_path=".vendored/config.json"):
+    """Load and return the vendored config from disk (see read_config).
+
+    Exits 0 when there is none.
+    """
+    config = read_config(config_path)
+    if config is None:
         print(f"Config not found: {config_path}")
         sys.exit(0)
-    with open(config_path) as f:
-        return json.load(f)
+    return config
 
 
 def _diff_names(*refs):
@@ -233,23 +306,26 @@ def matches_any_pattern(filepath, patterns):
 MANIFESTS_DIR = ".vendored/manifests"
 
 
-def read_manifest(vendor_name):
-    """Read a vendor's manifest file. Returns list of paths, or None if missing."""
+def read_manifest(vendor_name, ref=None):
+    """Read a vendor's manifest file, from disk or at ref.
+
+    Returns list of paths, or None if missing.
+    """
     manifest_path = os.path.join(MANIFESTS_DIR, f"{vendor_name}.files")
-    if not os.path.isfile(manifest_path):
+    text = _read_text(manifest_path, ref)
+    if text is None:
         return None
-    with open(manifest_path) as f:
-        return [line.strip() for line in f if line.strip()]
+    return [line.strip() for line in text.split("\n") if line.strip()]
 
 
-def get_protected_files(vendor_name, vendor_config):
-    """Get protected file patterns for a vendor.
+def get_protected_files(vendor_name, vendor_config, ref=None):
+    """Get protected file patterns for a vendor, from disk or at ref.
 
     If a manifest exists, use exact file paths from the manifest plus the
     manifest file itself. Falls back to config 'protected' patterns for v1
     vendors without manifests.
     """
-    manifest_files = read_manifest(vendor_name)
+    manifest_files = read_manifest(vendor_name, ref)
     if manifest_files is not None:
         # Manifest-driven: exact paths from manifest + the manifest files themselves
         protected = list(manifest_files)
@@ -257,15 +333,91 @@ def get_protected_files(vendor_name, vendor_config):
         protected.append(os.path.join(MANIFESTS_DIR, f"{vendor_name}.version"))
         protected.append(os.path.join(MANIFESTS_DIR, f"{vendor_name}.commit"))
         schema_path = os.path.join(MANIFESTS_DIR, f"{vendor_name}.schema")
-        if os.path.isfile(schema_path):
+        if _read_text(schema_path, ref) is not None:
             protected.append(schema_path)
         return protected
     # v1 fallback: glob patterns from config
     return vendor_config.get("protected", [])
 
 
-def check_vendor(vendor_name, vendor_config, changed_files, branch):
-    """Check a single vendor's protection rules. Returns list of violations."""
+def tracked_files(ref):
+    """Set of paths tracked at ref ("HEAD"), or in the index when ref is ""."""
+    if ref:
+        cmd = ["git", "ls-tree", "-r", "--name-only", "--full-tree", ref]
+    else:
+        cmd = ["git", "ls-files", "--full-name"]
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    return {f for f in result.stdout.split("\n") if f}
+
+
+def vendor_config_paths(vendor_name):
+    """Where a vendor's config entry lives: its own file, or config.json."""
+    return [os.path.join(CONFIGS_DIR, f"{vendor_name}.json"),
+            ".vendored/config.json"]
+
+
+def check_removed_vendor(vendor_name, vendor_config, changed_files, branch,
+                         base_ref, head_ref, head_vendors):
+    """Check a vendor registered at base_ref and not at the head.
+
+    vendor_config is the vendor's registry as base_ref had it. On the
+    vendor's removal branch the removal passes when it is complete; on any
+    other branch its protected changes (and its unregistering) are
+    violations. Returns list of violations; a file the removal left is
+    named with "(not removed)".
+    """
+    protected = get_protected_files(vendor_name, vendor_config, base_ref)
+    allowed = vendor_config.get("allowed", [])
+
+    if not is_removal_branch(branch, vendor_name):
+        config_paths = vendor_config_paths(vendor_name)
+        return [f for f in changed_files
+                if f in config_paths
+                or (matches_any_pattern(f, protected)
+                    and not matches_any_pattern(f, allowed))]
+
+    head = tracked_files(head_ref)
+    changed = set(changed_files)
+    violations = []
+
+    # Protected files modified instead of removed
+    for f in changed_files:
+        if f in head and matches_any_pattern(f, protected) \
+                and not matches_any_pattern(f, allowed):
+            violations.append(f)
+
+    # What the removal left: a listed file not deleted (a file another
+    # vendor's manifest lists may stay when unchanged), its manifests, its
+    # config entry
+    shared = set()
+    for other in head_vendors:
+        shared.update(read_manifest(other, head_ref) or [])
+    left = [f for f in read_manifest(vendor_name, base_ref) or []
+            if f in head and not (f in shared and f not in changed)]
+    left += [f for f in sorted(head)
+             if os.path.dirname(f) == MANIFESTS_DIR
+             and os.path.splitext(os.path.basename(f))[0] == vendor_name]
+    own_config, legacy_config = vendor_config_paths(vendor_name)
+    if own_config in head:
+        left.append(own_config)
+    legacy = _read_text(legacy_config, head_ref)
+    if legacy is not None \
+            and vendor_name in json.loads(legacy).get("vendors", {}):
+        left.append(legacy_config)
+    for f in left:
+        if f not in violations and f"{f} (not removed)" not in violations:
+            violations.append(f"{f} (not removed)")
+    return violations
+
+
+def check_vendor(vendor_name, vendor_config, changed_files, branch,
+                 base_ref=None):
+    """Check a single vendor's protection rules. Returns list of violations.
+
+    With base_ref, what the vendor's manifest at base_ref protected is
+    protected too, so deleting its manifest (while keeping its config) on
+    the branch does not unprotect its files.
+    """
     # Skip if branch matches this vendor's install_branch prefix
     install_branch = vendor_config.get("install_branch", "")
     if install_branch and branch.startswith(install_branch):
@@ -277,6 +429,9 @@ def check_vendor(vendor_name, vendor_config, changed_files, branch):
         return []
 
     protected = get_protected_files(vendor_name, vendor_config)
+    if base_ref is not None and read_manifest(vendor_name, base_ref) is not None:
+        protected = protected + get_protected_files(
+            vendor_name, vendor_config, base_ref)
     allowed = vendor_config.get("allowed", [])
     violations = []
 
@@ -302,18 +457,12 @@ def main():
     )
     args = parser.parse_args()
 
-    config = load_config()
-    vendors = config.get("vendors", {})
-
-    if not vendors:
-        print("No vendors configured")
-        sys.exit(0)
-
-    # Get files to check
+    # Determine base ref (and the head the removal check reads: HEAD, or
+    # the index in --staged mode)
     if args.staged:
-        changed_files = get_staged_files()
+        base_ref, head_ref = "HEAD", ""
     else:
-        # Determine base ref
+        head_ref = "HEAD"
         base_ref = args.base
         if not base_ref:
             # GitHub Actions sets GITHUB_BASE_REF for PRs
@@ -322,6 +471,26 @@ def main():
                 base_ref = f"origin/{github_base}"
             else:
                 base_ref = "origin/main"
+
+    config_path = ".vendored/config.json"
+    config = read_config(config_path)
+    vendors = (config or {}).get("vendors", {})
+    # A vendor registered at the base and not here is being removed
+    base_vendors = (read_config(config_path, base_ref) or {}).get("vendors", {})
+    removed = {name: cfg for name, cfg in base_vendors.items()
+               if name not in vendors}
+
+    if config is None and not removed:
+        print(f"Config not found: {config_path}")
+        sys.exit(0)
+    if not vendors and not removed:
+        print("No vendors configured")
+        sys.exit(0)
+
+    # Get files to check
+    if args.staged:
+        changed_files = get_staged_files()
+    else:
         changed_files = get_changed_files(base_ref)
         unread = get_unread_local_files(changed_files)
         if unread:
@@ -337,9 +506,19 @@ def main():
     all_violations = {}
 
     for vendor_name, vendor_config in vendors.items():
-        violations = check_vendor(vendor_name, vendor_config, changed_files, branch)
+        violations = check_vendor(vendor_name, vendor_config, changed_files,
+                                  branch, base_ref)
         if violations:
             all_violations[vendor_name] = violations
+
+    removal_violations = []
+    for vendor_name, vendor_config in removed.items():
+        violations = check_removed_vendor(
+            vendor_name, vendor_config, changed_files, branch,
+            base_ref, head_ref, vendors)
+        if violations:
+            all_violations[vendor_name] = violations
+            removal_violations.append(vendor_name)
 
     if all_violations:
         print("::error::Protected vendor files were modified!")
@@ -351,6 +530,10 @@ def main():
         print()
         print("These files are managed by their respective vendor install workflows.")
         print("To update them, use the install-vendored workflow instead.")
+        for vendor_name in removal_violations:
+            print(f"To remove {vendor_name}, commit what "
+                  f"`.vendored/remove {vendor_name}` leaves on a branch named "
+                  f"{removal_branch(vendor_name)}.")
         sys.exit(1)
     else:
         print("No vendor file violations detected.")

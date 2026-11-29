@@ -724,3 +724,74 @@ class TestUnregisteredConfig:
             "::error::'git-cicd' is not a registered vendor: "
             ".vendored/configs/git-cicd.json has no registry"]
         assert own.read_bytes() == before
+
+
+class TestRemovalBranchAndPullRequest:
+    """remove names the branch the check accepts and the pull request (gv-4842.3)."""
+
+    def _setup(self, tmp_repo):
+        configs_dir = tmp_repo / ".vendored" / "configs"
+        configs_dir.mkdir(parents=True)
+        (configs_dir / "git-deps.json").write_text(
+            json.dumps({"_vendor": {"repo": "o/git-deps"}}))
+        _write_file(tmp_repo, ".vendored/pkg/git-deps/git-deps")
+        _write_manifests(tmp_repo, "git-deps", [".vendored/pkg/git-deps/git-deps"],
+                         version="0.2.0\n")
+
+    def test_prints_branch_and_pull_request_after_removed_line(
+            self, tmp_repo, capsys):
+        self._setup(tmp_repo)
+        with patch("sys.argv", ["remove", "git-deps", "--force"]):
+            rem.main()
+        lines = capsys.readouterr().out.splitlines()
+        i = lines.index("Removed vendor: git-deps (3 files deleted)")
+        assert lines[i + 1:] == [
+            "Commit this on a branch named chore/remove-git-deps: "
+            "the vendor check accepts the removal there.",
+            "The change goes in a pull request the repository's owner merges.",
+        ]
+
+    def test_aborted_removal_names_no_branch(self, tmp_repo, capsys):
+        self._setup(tmp_repo)
+        with patch("sys.argv", ["remove", "git-deps"]), \
+                patch("builtins.input", return_value="n"):
+            with pytest.raises(SystemExit):
+                rem.main()
+        assert "chore/remove-" not in capsys.readouterr().out
+
+
+class TestSharedFiles:
+    """A file another vendor's manifest lists is kept (gv-4842.3)."""
+
+    def _setup(self, tmp_repo):
+        configs_dir = tmp_repo / ".vendored" / "configs"
+        configs_dir.mkdir(parents=True)
+        for vendor in ("tool", "other"):
+            (configs_dir / f"{vendor}.json").write_text(
+                json.dumps({"_vendor": {"repo": f"o/{vendor}"}}))
+        shared = _write_file(tmp_repo, ".github/shared.yml")
+        own = _write_file(tmp_repo, ".vendored/pkg/tool/run")
+        _write_manifests(tmp_repo, "tool",
+                         [".vendored/pkg/tool/run", ".github/shared.yml"])
+        _write_manifests(tmp_repo, "other", [".github/shared.yml"])
+        return shared, own
+
+    def test_get_shared_files(self, tmp_repo):
+        self._setup(tmp_repo)
+        assert rem.get_shared_files("tool") == {".github/shared.yml"}
+        assert rem.get_shared_files("other") == {
+            ".github/shared.yml", ".vendored/pkg/tool/run"}
+
+    def test_get_shared_files_without_manifests_dir(self, tmp_repo):
+        assert rem.get_shared_files("tool") == set()
+
+    def test_shared_file_is_kept_and_listed(self, tmp_repo, capsys):
+        shared, own = self._setup(tmp_repo)
+        with patch("sys.argv", ["remove", "tool", "--force"]):
+            rem.main()
+        assert shared.exists()
+        assert not own.exists()
+        out = capsys.readouterr().out
+        assert ("Kept (another vendor's manifest lists them):\n"
+                "    .github/shared.yml\n") in out
+        assert "  .github/shared.yml\n" not in out.split("Kept")[0]
