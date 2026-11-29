@@ -130,6 +130,7 @@ on:
           - "Release / git-vendored:release"
           - "Update Vendored / git-vendored:update-vendored"
           - "Validate Vendor / git-vendored:validate"
+          - "Upgrade Check / git-vendored:upgrade-check"
       vendor:
         description: "Vendor to update, or all (Update Vendored / git-vendored:update-vendored)"
         required: false

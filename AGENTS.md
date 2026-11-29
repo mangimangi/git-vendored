@@ -36,6 +36,20 @@ python3 .vendored/install --list              # list installed vendors
 python3 validate <owner/repo> --version latest # check a repo implements the vendor contract
 ```
 
+Every pull request also runs the upgrade check (`upgrade-check`, Upgrade
+Check), vendored from `mangimangi/git-dev` at `.vendored/pkg/git-dev/` and
+updated by the `update-vendored` job like any vendor (never edit it here).
+The config takes it with an `include` line of `.vendored/pkg/git-dev/jobs.json`
+with an empty limit (no secret, no permission). In a scratch repository it
+installs each baseline of the four tools from `baselines.json`, upgrades to
+the newest releases with `.vendored/install all` as the update job does, then
+upgrades git-vendored to the commit under test through an override, and after
+each step proves the versions, `.vendored/check`, `git-cicd generate` and
+`verify`, `decide`, git-semver, and that a second update changes nothing; one
+result line per baseline. It pushes nothing and opens no pull request. It
+overlaps `real-install` on purpose (that one is this repository's own). Run it
+by hand from the repository root: `.vendored/pkg/git-dev/upgrade-check`.
+
 Release, vendor update and vendor validation are git-cicd jobs too
 (`.vendored/configs/git-cicd.json`): `release` (runs on merge to `main`;
 `.vendored/pkg/git-semver/release` tags the landed commit `v<VERSION>` and
