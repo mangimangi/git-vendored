@@ -31,9 +31,4 @@ The installer asks git-deps which version to install.
 ## [0.2.2] - 2026-11-29
 
 ### Changed
-- pearls: estimate gv-107b
-- create issue gv-107b: Every pull request runs the upgrade check
-- chore: install git-dev v0.1.0 (#165)
-- chore: install git-deps v0.2.0 (#159)
-- chore: install git-semver v0.5.0, git-vendored v0.2.1 (#164)
-
+- Every pull request runs the upgrade check (`upgrade-check`, vendored from `mangimangi/git-dev`), taken into `.vendored/configs/git-cicd.json` with an `include` line that grants it no secret and no permission. `README.md` and `AGENTS.md` describe what it proves and how to run it by hand (`.vendored/pkg/git-dev/upgrade-check`).
