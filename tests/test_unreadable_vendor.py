@@ -24,7 +24,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from conftest import git_deps_answer
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTALL = ROOT / "templates" / "install"
@@ -56,7 +55,7 @@ HINT = ('a "not found" answer usually means a private repository; mark it '
 
 @pytest.fixture(autouse=True)
 def _fresh_run(monkeypatch):
-    monkeypatch.setattr(inst, "_LABELS_NOT_CONSULTED_SAID", False)
+    inst._LABELS_READ.clear()
     monkeypatch.delenv(inst.HANDOVER_ENV, raising=False)
     monkeypatch.delenv("VENDORED_PRIVATE", raising=False)
     monkeypatch.delenv("VENDORED_VENDOR", raising=False)
@@ -232,22 +231,15 @@ class TestAllPastAnUnreadableVendor:
             f"::error::{bad} could not be read (cannot access repo "
             f"{missing}); it was not installed")
 
-    def test_git_deps_unknown_is_skipped_too(self, vendor_repo, adopter,
-                                             monkeypatch, capsys, tmp_path,
-                                             git_deps_stub):
-        """As in the run that found this: git-deps answers `unknown`."""
+    def test_unreadable_labels_are_skipped_too(self, vendor_repo, adopter,
+                                               monkeypatch, capsys):
+        """A vendor whose labels file cannot be read is skipped as one
+        whose repository cannot be read: never resolved from tags alone."""
         repos = {n: make_tool(vendor_repo, n) for n in NAMES}
         for repo in repos.values():
             _main(monkeypatch, repo.url, "--version", "1.0.0")
-        stub = git_deps_stub({})
-        answers = {}
-        for name, repo in repos.items():
-            sha = repo.rev("v1.1.0^{commit}")
-            answers[f"git:{repo.url} latest"] = git_deps_answer(
-                "ok", "1.1.0", "v1.1.0", sha)
-        answers[f"git:{repos['beta'].url} latest"] = git_deps_answer(
-            "unknown", error="cannot list the tags: Repository not found")
-        stub.set(answers)
+        repos["beta"].write("git-deps.labels.json", "{not json")
+        repos["beta"].commit("broken labels")
         capsys.readouterr()
         with pytest.raises(SystemExit) as exc:
             _main(monkeypatch, "all")
@@ -255,9 +247,10 @@ class TestAllPastAnUnreadableVendor:
         assert [version(adopter, n) for n in NAMES] == \
             ["1.1.0", "1.0.0", "1.1.0"]
         out = capsys.readouterr().out
-        assert "::error::git-deps could not read" in out
+        assert "::error::Cannot read the labels of" in out
+        assert "git-deps.labels.json is not valid JSON" in out
         assert f"::error::beta: {HINT}" in out
-        assert "::error::beta could not be read (git-deps could not read" \
+        assert "::error::beta could not be read (cannot read the labels of" \
             in out
 
     def test_one_named_vendor_fails_as_before(self, vendor_repo, adopter,

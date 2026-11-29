@@ -44,11 +44,23 @@ Environment:
     GITHUB_TOKEN     - Auth for public repos; opens the PR in --pr mode when
                        no write token is set (such a PR gets no checks)
     GH_TOKEN         - Fallback auth token
-    GIT_DEPS_OVERRIDES - Read by git-deps, never by this installer: a vendor
-                       git-deps answers as overridden is fetched at the
-                       override's commit, its manifest records the ref and
-                       the sha, and a warning says so. --pr is refused while
-                       it is set (only whether it is set is checked).
+    GIT_DEPS_OVERRIDES - Installs vendors at an unreleased ref, for one
+                       run (a test). Read by this installer: a
+                       comma-separated list of <name-or-source>=<ref>
+                       pairs when the value contains `=` (each split on
+                       its last `=`), else the path of a JSON file holding
+                       an object of strings. A key names a vendor by its
+                       name or its source URL, with or without `git:`. A
+                       40-hex ref is a commit (fetched to confirm it); any
+                       other ref is a tag (an annotated tag's commit), then
+                       a branch, looked up with `git ls-remote`. The vendor
+                       is fetched at that commit, no label is consulted, a
+                       warning names the ref and the sha, and its manifest
+                       records the ref (the bare X.Y.Z for a vX.Y.Z tag)
+                       and the sha. A key that names no vendor of the run is
+                       said once; a malformed value or a ref the source does
+                       not have stops the run with nothing changed. --pr is
+                       refused while it is set (an empty value is unset).
 
     The arguments can also be given through the environment (command-line
     arguments win):
@@ -56,21 +68,25 @@ Environment:
     VENDORED_VERSION - version, used when --version is not given
     VENDORED_PRIVATE - true/1/yes sets --private; false/0/no/empty does not
 
-Versions: resolved through git-deps (`git-deps resolve --json`) when it is
-installed as the vendor git-deps (.vendored/pkg/git-deps/git-deps) or on
-PATH, so `latest` is the newest version no publisher's label rules out,
-and a version named with --version that a label rules out is refused
-unless --allow-labelled is given (never for `latest`; `all` goes on with
-the other vendors and exits non-zero); without it, from the vendor's tags alone, with one warning a run that labels
-were not consulted.
+Versions: resolved from the vendor's version tags and its publisher's
+labels (git-deps.labels.json, format 1, at the root of the vendor's
+default branch, read through git; git-semver writes it), so `latest` is
+the newest version no `defect` or `eol` label rules out (each newer one is
+named with its labels), and a version named with --version that a label
+rules out is refused unless --allow-labelled is given (never for
+`latest`; `all` goes on with the other vendors and exits non-zero). A
+vendor whose labels file cannot be read is not installed; one with no
+labels file has no labels.
 
 Handover: run as the installed .vendored/install for the normal update
 (`all`, `git-vendored`, or git-vendored's repo), it first resolves the
-target git-vendored (--version, default latest) through git (and git-deps,
-when present) and, when that
-is not the installed version, runs that version's installer with the same
-arguments instead of its own code, so a defect in an installed version
-does not stop the update.
+target git-vendored (--version, default latest) through git, from its
+tags and labels or at a GIT_DEPS_OVERRIDES override, exactly as above
+(a labelled version is refused here too), and, when that is not the
+installed version, runs that version's installer with the same arguments
+instead of its own code, so a defect in an installed version does not
+stop the update. git-vendored never calls, installs or requires git-deps;
+a git-deps installed as a vendor is an ordinary vendor.
     GIT_VENDORED_HANDOVER - Set (to the target version) for the target's
                             run; when set, no handover is made
 """
@@ -415,27 +431,6 @@ def ls_remote_tags(repo, token):
     return ls_remote(repo, token)[0]
 
 
-def _parse_ls_remote(stdout):
-    """Tag -> commit from `git ls-remote --tags` output.
-
-    For an annotated tag the peeled `refs/tags/X^{}` line gives the commit;
-    a lightweight tag's own sha is its commit.
-    """
-    tags = {}
-    peeled = {}
-    for line in stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) != 2 or not parts[1].startswith("refs/tags/"):
-            continue
-        sha, ref = parts[0].strip(), parts[1].strip()[len("refs/tags/"):]
-        if ref.endswith("^{}"):
-            peeled[ref[:-3]] = sha
-        else:
-            tags[ref] = sha
-    tags.update(peeled)
-    return tags
-
-
 def list_tags(repo, token):
     """Tag -> commit for a vendor, or exit when the repo cannot be read."""
     tags, detail = ls_remote(repo, token)
@@ -456,7 +451,7 @@ def _fetch_commit(url, commit, checkout, token):
 
     `git init` + `git fetch --depth 1 <url> <commit>` + a checkout of
     FETCH_HEAD: how an override is fetched, so the installed commit is the
-    one git-deps named, whether its ref is a branch, a tag or a sha.
+    override named, whether its ref is a branch, a tag or a sha.
     """
     env = _git_env(token, url)
     for cmd in (["git", "init", "-q", checkout],
@@ -534,9 +529,9 @@ def _read_json(path):
 # ── Version resolution ────────────────────────────────────────────────────
 
 # version: what install.sh is given (and, unless overridden, recorded); tag:
-# the ref fetched (VENDOR_REF); commit: its sha. override: the ref a git-deps
-# override (GIT_DEPS_OVERRIDES) named, else None; it is fetched by commit and
-# recorded as the manifest's version.
+# the ref fetched (VENDOR_REF); commit: its sha. override: for an install at
+# a GIT_DEPS_OVERRIDES ref, what the manifest records (the ref, or the bare
+# X.Y.Z of a vX.Y.Z tag ref), else None; it is fetched by commit.
 Resolved = collections.namedtuple("Resolved", "version tag commit override",
                                   defaults=(None,))
 
@@ -546,193 +541,20 @@ def recorded_version(resolved):
     return resolved.override or resolved.version
 
 
-def _parse_version(text):
-    """Return a version's numeric parts as a tuple, or None if not a version."""
-    parts = text.split(".")
-    if not parts or not all(p.isdigit() for p in parts):
-        return None
-    return tuple(int(p) for p in parts)
-
-
-def version_tags(tags, prefix=""):
-    """Version tags of one series: {version: (tag, commit)}.
-
-    A version tag is `<prefix>vX.Y.Z` or `<prefix>X.Y.Z` with numeric parts.
-    With no prefix (the vendor's root series), tags containing '/' are a
-    component's series (`<subdir>/vX.Y.Z`) and are left out. Tags that are
-    not versions (such as `latest`) are ignored. When both `vX` and `X`
-    exist, `vX` wins.
-    """
-    found = {}
-    for tag, commit in tags.items():
-        if not tag.startswith(prefix):
-            continue
-        rest = tag[len(prefix):]
-        if "/" in rest:
-            continue
-        bare = rest[1:] if rest.startswith("v") else rest
-        if _parse_version(bare) is None:
-            continue
-        if bare in found and not rest.startswith("v"):
-            continue
-        found[bare] = (tag, commit)
-    return found
-
-
 def pick_version(tags, requested_version, prefix=""):
-    """Resolve a requested version against tag -> commit.
+    """Resolve a requested version against tag -> commit, labels aside.
 
-    Returns (Resolved, None) or (None, reason). `latest` (or empty) is the
-    highest version tag by numeric order; an explicit version X is tag
-    `<prefix>vX` if it exists, else `<prefix>X`.
+    Returns (Resolved, None) or (None, reason): choose_version with no
+    labels. `latest` (or empty) is the highest version tag by numeric
+    order; an explicit version X is tag `<prefix>vX` if it exists, else
+    `<prefix>X`. validate resolves with it.
     """
-    if requested_version and requested_version != "latest":
-        for tag in (f"{prefix}v{requested_version}",
-                    f"{prefix}{requested_version}"):
-            if tag in tags:
-                return Resolved(requested_version, tag, tags[tag]), None
+    choice = choose_version(tags, {}, requested_version, prefix)
+    if choice.problem == "no-tag":
         return None, f"no tag for {requested_version}"
-    versions = version_tags(tags, prefix)
-    if not versions:
+    if choice.problem:
         return None, "no version tags found"
-    best = max(versions, key=_parse_version)
-    tag, commit = versions[best]
-    return Resolved(best, tag, commit), None
-
-
-# ── Resolution through git-deps ───────────────────────────────────────────
-#
-# git-deps is the one resolver every installer asks: its `resolve --json`
-# object (format 1) says which version, tag and commit to use, and whether a
-# publisher's label (`defect`, `eol`) rules a version out. git-vendored reads
-# that object and nothing else of git-deps: it parses no labels file and no
-# GIT_DEPS_OVERRIDES value. When git-deps is absent (or cannot be used),
-# versions resolve from tags alone, as before, and one warning says so.
-
-GIT_DEPS_INSTALLED = ".vendored/pkg/git-deps/git-deps"
-GIT_DEPS_FORMAT = 1
-# Set once the "labels were not consulted" warning is printed (once a run).
-_LABELS_NOT_CONSULTED_SAID = False
-
-
-def find_git_deps():
-    """The git-deps to ask: the installed vendor, else one on PATH, else None.
-
-    The installed vendor is `.vendored/pkg/git-deps/git-deps` (git-deps's
-    install.sh writes `$VENDOR_INSTALL_DIR/git-deps`).
-    """
-    if os.path.isfile(GIT_DEPS_INSTALLED):
-        return GIT_DEPS_INSTALLED
-    return shutil.which("git-deps")
-
-
-def ask_git_deps(repo, request, token):
-    """Ask git-deps how `request` resolves for `repo`: (answer, None).
-
-    (None, why) when git-deps is absent or cannot be used: not found, it
-    cannot be run, its output is not exactly one JSON object, or the
-    object's `format` is not 1. The token reaches git-deps only through the
-    environment (_git_env, the vendor URL's scoped header), never in argv.
-    """
-    exe = find_git_deps()
-    if exe is None:
-        return None, (f"not found (no {GIT_DEPS_INSTALLED}, "
-                      "no git-deps on PATH)")
-    url = vendor_git_url(repo)
-    try:
-        result = subprocess.run(
-            [exe, "resolve", "--source", f"git:{url}", "--request",
-             request or "latest", "--json"],
-            capture_output=True, text=True, env=_git_env(token, url),
-        )
-    except OSError as e:
-        return None, f"could not be used ({exe} cannot be run: {e.strerror or e})"
-    try:
-        answer = json.loads(result.stdout)
-    except ValueError:
-        answer = None
-    if not isinstance(answer, dict):
-        return None, (f"could not be used ({exe} did not print one JSON "
-                      f"object, exit {result.returncode})")
-    if answer.get("format") != GIT_DEPS_FORMAT:
-        return None, (f"could not be used ({exe} answered format "
-                      f"{answer.get('format')!r}, this installer reads "
-                      f"format {GIT_DEPS_FORMAT})")
-    return answer, None
-
-
-def say_labels_not_consulted(why):
-    """Print, once a run, that versions resolve from tags alone."""
-    global _LABELS_NOT_CONSULTED_SAID
-    if _LABELS_NOT_CONSULTED_SAID:
-        return
-    _LABELS_NOT_CONSULTED_SAID = True
-    print(f"::warning::git-deps {why}: labels were not consulted; "
-          "resolving versions from tags alone")
-
-
-def label_text(label):
-    """One label as git-deps gave it: `name: reason (fixed in X)`."""
-    if not isinstance(label, dict):
-        return str(label)
-    text = f"{label.get('name') or 'label'}: {label.get('reason') or '(no reason given)'}"
-    if label.get("fixed_in"):
-        text += f" (fixed in {label['fixed_in']})"
-    return text
-
-
-def answer_labels(answer):
-    """The labels of a git-deps answer, as a list."""
-    labels = answer.get("labels") if isinstance(answer, dict) else None
-    return labels if isinstance(labels, list) else []
-
-
-def _say_passed_over(vendor_name, repo, resolved, token):
-    """Name each version newer than `latest`'s answer, and why it was passed.
-
-    The newer versions are the vendor's `vX.Y.Z` tags; why comes from one
-    more `git-deps resolve --request <version>` each, whose labels say it.
-    """
-    tags, _ = ls_remote(repo, token)
-    best = _parse_version(resolved.version)
-    if not tags or best is None:
-        return
-    newer = [v for v, (tag, _) in version_tags(tags).items()
-             if tag == f"v{v}" and _parse_version(v) > best]
-    for version in sorted(newer, key=_parse_version, reverse=True):
-        answer, _ = ask_git_deps(repo, version, token)
-        labels = answer_labels(answer)
-        why = ("; ".join(label_text(label) for label in labels) if labels
-               else "ruled out by git-deps")
-        print(f"{vendor_name}: passed over {version} (newer than "
-              f"{resolved.version}): {_scrub(why, token)}")
-
-
-def _overridden(vendor_name, answer):
-    """Resolved for an override (`"overridden": true`), or None.
-
-    The commit is the answer's sha and the ref its `override` (a branch, a
-    tag or a sha), recorded as the manifest's version; install.sh is given
-    the bare version when the ref is a vX.Y.Z tag, else the ref. Labels are
-    not consulted: git-deps does not read them for an overridden source.
-    """
-    ref, sha = answer.get("override"), answer.get("sha")
-    if not (isinstance(ref, str) and ref and isinstance(sha, str) and sha):
-        return None
-    version = answer.get("version")
-    if not (isinstance(version, str) and version):
-        version = ref
-    print(f"::warning::{vendor_name}: installing override {ref} ({sha}), "
-          "not a release; labels not consulted")
-    return Resolved(version, ref, sha, ref)
-
-
-def _resolved_from(answer):
-    """Resolved from an `ok` answer, or None when it lacks a field."""
-    fields = [answer.get(k) for k in ("version", "tag", "sha")]
-    if not all(isinstance(f, str) and f for f in fields):
-        return None
-    return Resolved(*fields)
+    return Resolved(choice.version, choice.tag, choice.commit), None
 
 
 ALLOW_LABELLED_FLAG = "--allow-labelled"
@@ -751,38 +573,46 @@ class LabelledVersionRefused(Exception):
         self.version = version
 
 
-def _labelled(vendor_name, repo, requested_version, answer, token,
-              allow_labelled):
-    """A `finding` answer: refuse it, or with --allow-labelled install it.
+def _say_passed_over(vendor_name, choice, token):
+    """Name each version newer than `latest`'s choice, and the labels why."""
+    for version, ruling in choice.passed:
+        why = "; ".join(label_text(label) for label in ruling)
+        print(f"{vendor_name}: passed over {version} (newer than "
+              f"{choice.version}): {_scrub(why, token)}")
 
-    For a version asked for by name, prints the version and each label (as
-    git-deps gave it: name, reason, fixing version) and the flag that would
-    install it, then raises LabelledVersionRefused; with --allow-labelled it
-    prints the same labels as warnings and returns the version. For
-    `latest` (every version is ruled out) it always refuses: the flag does
-    not apply to `latest`.
+
+def _labelled(vendor_name, repo, requested_version, choice, token,
+              allow_labelled):
+    """A version a label rules out: refuse it, or with --allow-labelled
+    install it.
+
+    For a version asked for by name, prints the version and each label
+    (name, reason, fixing version) and the flag that would install it, then
+    raises LabelledVersionRefused; with --allow-labelled it prints the same
+    labels as warnings and returns the version. For `latest` (every version
+    is ruled out) it always refuses: the flag does not apply to `latest`.
     """
-    labels = [_scrub(label_text(label), token)
-              for label in answer_labels(answer)]
-    if requested_version in ("", "latest"):
+    where = f"{LABELS_FILE} of {repo}"
+    if choice.problem == "all-labelled":
         print(f"::error::Every version of {vendor_name} is ruled out by a "
-              f"label (git-deps, {repo}); nothing was installed")
-        for line in labels:
-            print(f"  {line}")
+              f"label ({where}); nothing was installed")
+        for version, ruling in choice.passed:
+            for label in ruling:
+                print(f"  {version}: {_scrub(label_text(label), token)}")
         if allow_labelled:
             print(f"{ALLOW_LABELLED_FLAG} does not apply to latest: name a "
                   "version with --version to install it anyway.")
         raise LabelledVersionRefused(vendor_name, "latest")
-    resolved = _resolved_from(answer)
-    if allow_labelled and resolved is not None:
-        print(f"::warning::{vendor_name} {resolved.version} is ruled out by "
+    labels = [_scrub(label_text(label), token) for label in choice.ruling]
+    if allow_labelled:
+        print(f"::warning::{vendor_name} {choice.version} is ruled out by "
               f"a label; installing it because {ALLOW_LABELLED_FLAG} was "
               "given:")
         for line in labels:
             print(f"::warning::  {line}")
-        return resolved
+        return Resolved(choice.version, choice.tag, choice.commit)
     print(f"::error::{vendor_name} {requested_version} is ruled out by a "
-          f"label (git-deps, {repo}):")
+          f"label ({where}):")
     for line in labels:
         print(f"  {line}")
     print(f"To install it anyway, name it with --version {requested_version} "
@@ -790,81 +620,112 @@ def _labelled(vendor_name, repo, requested_version, answer, token,
     raise LabelledVersionRefused(vendor_name, requested_version)
 
 
-def resolve_with_git_deps(vendor_name, repo, requested_version, token, answer,
-                          allow_labelled=False):
-    """Resolved from git-deps's answer; exits on `unknown` and `error`.
+def vendor_override(name, repo, token):
+    """Resolved at GIT_DEPS_OVERRIDES's ref for this vendor, or None.
 
-    `finding` is refused (LabelledVersionRefused) unless the version was
-    named and --allow-labelled given (_labelled).
-
-    `unknown` (the source or its labels could not be read) never falls back
-    to resolving from tags alone: an answer that skipped the labels could
-    pick a ruled-out version.
+    The ref's commit is fetched by sha; the manifest records the bare
+    version for a vX.Y.Z tag ref, else the ref, and the sha as the commit.
+    No label is consulted. A malformed value or a ref the source does not
+    have stops the run (exit 1) before anything of the vendor is written.
     """
-    status = answer.get("status")
-    error = _scrub(str(answer.get("error") or ""), token)
-    if status == "ok" and answer.get("overridden") is True:
-        resolved = _overridden(vendor_name, answer)
-        if resolved is not None:
-            return resolved
-        error = error or "its override answer has no ref or sha"
-    elif status == "ok":
-        resolved = _resolved_from(answer)
-        if resolved is not None:
-            if requested_version in ("", "latest"):
-                _say_passed_over(vendor_name, repo, resolved, token)
-            return resolved
-        error = error or "its answer has no version, tag or sha"
-    elif status == "finding":
-        return _labelled(vendor_name, repo, requested_version, answer, token,
-                         allow_labelled)
-    elif status == "unknown":
-        print(f"::error::git-deps could not read {repo}, so {vendor_name} is "
-              "not installed (labels must be read to resolve a version)")
-        if error:
-            print(error)
-        raise VendorUnreadable(f"git-deps could not read {repo}")
-    print(f"::error::git-deps could not resolve version "
-          f"{requested_version or 'latest'} of {vendor_name} ({repo}): "
-          f"{error or f'status {status!r}'}")
-    raise VendorUnreadable(f"git-deps could not resolve version "
-                           f"{requested_version or 'latest'} of {repo}")
+    if not overrides_set():
+        return None
+    found, why = find_override(name, vendor_git_url(repo), token)
+    if found is None and why is None:
+        return None
+    if found is None:
+        print(f"::error::{_scrub(why, token)}")
+        print("Nothing was installed.")
+        sys.exit(1)
+    ref, sha = found
+    version = override_version(ref)
+    print(f"::warning::{name}: installing override {ref} ({sha}), "
+          "not a release; labels not consulted")
+    sys.stdout.flush()
+    return Resolved(version, ref, sha, version)
+
+
+def prepare_overrides(run_vendors):
+    """Check GIT_DEPS_OVERRIDES before anything changes; say unused keys.
+
+    `run_vendors` is [(name, vendor_config)] of the vendors the run names.
+    A malformed value, or a ref one of them does not have, stops the run
+    (exit 1) with nothing changed. A key that names none of them is said
+    once and is not an error.
+    """
+    overrides, why = parse_overrides(os.environ.get(OVERRIDES_ENV, ""))
+    if overrides is None:
+        print(f"::error::{why}")
+        print("Nothing was changed.")
+        sys.exit(1)
+    used = set()
+    for name, vendor_config in run_vendors:
+        repo = vendor_config.get("repo")
+        if not repo:
+            continue
+        url = vendor_git_url(repo)
+        keys = [k for k in overrides if override_matches(k, name, url)]
+        if not keys:
+            continue
+        used.update(keys)
+        try:
+            token = get_auth_token(vendor_config)
+        except VendorUnreadable:
+            sys.exit(1)
+        found, why = find_override(name, url, token)
+        if found is None:
+            print(f"::error::{_scrub(why, token)}")
+            print("Nothing was changed.")
+            sys.exit(1)
+    for key in overrides:
+        if key not in used:
+            print(f"{OVERRIDES_ENV}: {key} names no vendor of this run; "
+                  "it is not used")
 
 
 def resolve_version(vendor_name, repo, requested_version, token, prefix="",
-                    allow_labelled=False):
+                    allow_labelled=False, name=None):
     """Resolve the version, tag and commit to install for a vendor.
 
-    The single place a requested version becomes a tag and a commit. When
-    git-deps is present it answers (resolve_with_git_deps): `latest` is the
-    newest version no label rules out. Otherwise, and for a component's
-    prefixed tags, the versions are the vendor's version tags as
-    `git ls-remote --tags` lists them, and `latest` is the highest of them.
-    A version a label rules out raises LabelledVersionRefused, unless it was
-    named and `allow_labelled` is set (--allow-labelled).
+    The single place a requested version becomes a tag and a commit: from
+    the vendor's version tags (`git ls-remote --tags`) and its publisher's
+    labels (read_labels, choose_version), for the root series and a
+    component's prefixed tags alike (a label's key is the full tag name).
+    `latest` is the newest version no `defect` or `eol` label rules out,
+    and each newer one is named with its labels. A version a label rules
+    out raises LabelledVersionRefused, unless it was named and
+    `allow_labelled` is set (--allow-labelled). A labels file that cannot
+    be read stops the vendor (VendorUnreadable): it is never resolved from
+    its tags alone. A vendor GIT_DEPS_OVERRIDES names (by `name`, else
+    `vendor_name`, or by its source) is resolved at the override's commit
+    instead (vendor_override).
     """
-    if prefix:
-        print(f"::warning::{vendor_name}: labels are not consulted for "
-              f"prefixed tags ({prefix}vX.Y.Z); resolving from tags alone")
-    else:
-        answer, why = ask_git_deps(repo, requested_version, token)
-        if answer is not None:
-            return resolve_with_git_deps(vendor_name, repo, requested_version,
-                                         token, answer, allow_labelled)
-        say_labels_not_consulted(why)
+    override = vendor_override(name or vendor_name, repo, token)
+    if override is not None:
+        return override
     tags = list_tags(repo, token)
-    resolved, reason = pick_version(tags, requested_version, prefix)
-    if resolved is None:
-        if reason.startswith("no tag"):
-            why = f"version {requested_version} has no tag in {repo}"
-            print(f"::error::Version {requested_version} of {vendor_name} "
-                  f"has no tag in {repo}")
-        else:
-            why = f"{repo} has no version tags"
-            print(f"::error::{repo} has no version tags "
-                  f"(expected tags like v1.0.0)")
-        raise VendorUnreadable(why)
-    return resolved
+    labels, why = read_labels(vendor_git_url(repo), token)
+    if labels is None:
+        print(f"::error::Cannot read the labels of {repo} ({LABELS_FILE}), "
+              f"so {vendor_name} is not installed (labels must be read to "
+              "resolve a version)")
+        print(_scrub(why, token))
+        raise VendorUnreadable(f"cannot read the labels of {repo}")
+    choice = choose_version(tags, labels, requested_version, prefix)
+    if choice.problem == "no-tag":
+        print(f"::error::Version {requested_version} of {vendor_name} "
+              f"has no tag in {repo}")
+        raise VendorUnreadable(f"version {requested_version} has no tag in "
+                               f"{repo}")
+    if choice.problem == "no-versions":
+        print(f"::error::{repo} has no version tags "
+              f"(expected tags like v1.0.0)")
+        raise VendorUnreadable(f"{repo} has no version tags")
+    if choice.problem:
+        return _labelled(vendor_name, repo, requested_version, choice, token,
+                         allow_labelled)
+    _say_passed_over(vendor_name, choice, token)
+    return Resolved(choice.version, choice.tag, choice.commit)
 
 
 # ── Manifest helpers ──────────────────────────────────────────────────────
@@ -1459,7 +1320,7 @@ def install_new_vendor(repo, version, token, name=None, deps_mode=None,
 
     # Pre-validate: the version's tag, then that tag has an installer
     resolved = resolve_version(repo, repo, version, token,
-                               allow_labelled=allow_labelled)
+                               allow_labelled=allow_labelled, name=name)
     with fetch_vendor(repo, resolved.tag, token, resolved.commit,
                       by_commit=bool(resolved.override)) as checkout:
         check_install_sh(checkout, repo)
@@ -1853,10 +1714,11 @@ def _push_url():
 
 
 def push_branch(branch, token=None):
-    """Push the install branch, with `token` when given.
+    """Push `branch` to origin, with `token` when given.
 
-    --force-with-lease: these install branches are ephemeral automation
+    --force-with-lease: install branches are ephemeral automation
     artifacts; a stale remote ref from a prior run must not block the push.
+    (.vendored/remove --pr pushes only a branch origin does not have.)
 
     With a token (the write token), it is passed as an http.extraHeader for
     origin's push URL through GIT_CONFIG_* (see _auth_env): never in argv,
@@ -1870,6 +1732,23 @@ def push_branch(branch, token=None):
         env = _auth_env(os.environ.copy(), _push_url(), _auth_header(token))
     return subprocess.run(
         ["git", "push", "--force-with-lease", "-u", "origin", branch],
+        capture_output=True, text=True, env=env,
+    )
+
+
+def _gh_env(token):
+    """The environment gh runs in: GH_TOKEN set to `token` when given."""
+    env = os.environ.copy()
+    if token:
+        env["GH_TOKEN"] = token
+    return env
+
+
+def open_pull_request(title, body, head, base, env):
+    """Open a pull request of `head` into `base` with gh (the host act)."""
+    return subprocess.run(
+        ["gh", "pr", "create", "--title", title, "--body", body,
+         "--head", head, "--base", base],
         capture_output=True, text=True, env=env,
     )
 
@@ -1937,18 +1816,14 @@ def require_write_token_in_ci(allow_workflow_token=False):
     sys.exit(1)
 
 
-OVERRIDES_ENV = "GIT_DEPS_OVERRIDES"
-
-
 def refuse_pr_under_override():
     """Fail --pr while GIT_DEPS_OVERRIDES is set, before anything changes.
 
     An override installs a vendor at an unreleased ref, for a test
-    workspace: such an install is never proposed to a repository (git-deps
-    advises a tool that releases to refuse while it is set). Only whether
-    the variable is set is checked; its value is git-deps's to read.
+    workspace: such an install is never proposed to a repository. The
+    variable counts as set when its value is not empty.
     """
-    if not os.environ.get(OVERRIDES_ENV):
+    if not overrides_set():
         return
     print(f"::error::--pr is refused while {OVERRIDES_ENV} is set: an "
           "override installs a vendor at an unreleased ref, for a test, and "
@@ -1973,7 +1848,8 @@ def create_pull_request(results, skipped=None):
     overridden = [r["vendor"] for r in results if r.get("overridden")]
     if overridden:
         print(f"::error::No pull request: {', '.join(overridden)} "
-              "installed at a git-deps override (an unreleased ref, for a "
+              "installed at a GIT_DEPS_OVERRIDES override (an unreleased "
+              "ref, for a "
               "test); nothing was pushed.")
         sys.exit(1)
     meta = get_pr_metadata(results, skipped)
@@ -1990,11 +1866,8 @@ def create_pull_request(results, skipped=None):
     # GitHub starts no workflows for a pull request opened with a workflow's
     # own GITHUB_TOKEN, so it would get no checks.
     pat = write_token()
-    gh_env = os.environ.copy()
-    github_token = os.environ.get("GITHUB_TOKEN", "")
-    pr_token = pat or github_token
-    if pr_token:
-        gh_env["GH_TOKEN"] = pr_token
+    pr_token = pat or os.environ.get("GITHUB_TOKEN", "")
+    gh_env = _gh_env(pr_token)
 
     subprocess.run(
         ["git", "config", "user.name", "github-actions[bot]"],
@@ -2088,11 +1961,7 @@ def create_pull_request(results, skipped=None):
     if not pat:
         body += NO_CHECKS_NOTE
 
-    pr_result = subprocess.run(
-        ["gh", "pr", "create", "--title", title, "--body", body,
-         "--head", branch, "--base", "main"],
-        capture_output=True, text=True, env=gh_env,
-    )
+    pr_result = open_pull_request(title, body, branch, "main", gh_env)
 
     if pr_result.returncode != 0:
         output = pr_result.stdout + pr_result.stderr
@@ -2571,8 +2440,9 @@ def main():
     )
     parser.add_argument(
         ALLOW_LABELLED_FLAG, action="store_true", dest="allow_labelled",
-        help="Install a version named with --version even though a git-deps "
-             "label (defect, eol) rules it out; never applies to latest"
+        help="Install a version named with --version even though its "
+             "publisher's label (defect, eol) rules it out; never applies "
+             "to latest"
     )
     args = parser.parse_args()
     try:
@@ -2581,8 +2451,31 @@ def main():
         sys.exit(1)
 
 
+def _run_vendors(args, vendors, registered_name, gv_registry):
+    """[(name, vendor_config)] of the vendors this run names, as run() does."""
+    target = args.target
+    if target == "all":
+        named = list(vendors.items())
+        if gv_registry:
+            named.insert(0, (GIT_VENDORED, gv_registry))
+        return named
+    if _is_repo_spec(target):
+        if registered_name:
+            return [(registered_name, vendors[registered_name])]
+        return [(args.name or vendor_name_for(target),
+                 {"repo": target, "private": bool(args.private)})]
+    if gv_registry:
+        return [(GIT_VENDORED, gv_registry)]
+    if target in vendors:
+        return [(target, vendors[target])]
+    return []
+
+
 def run(args, parser):
     """main() once the arguments are parsed."""
+    # A run reads each source's labels and override refs afresh.
+    _LABELS_READ.clear()
+    _OVERRIDE_SHAS.clear()
 
     # Query commands: --list doesn't need a target
     if args.list_vendors:
@@ -2662,6 +2555,8 @@ def run(args, parser):
     gv_registry = None
     if args.target in ("all", GIT_VENDORED):
         gv_registry = unregistered_git_vendored(vendors)
+    prepare_overrides(_run_vendors(args, vendors, registered_name,
+                                   gv_registry))
     if gv_registry:
         register_git_vendored(gv_registry)
 
@@ -2697,8 +2592,8 @@ def run(args, parser):
         if refused or unreadable:
             # The vendors that updated still get their pull request, which
             # names the ones skipped; the run then fails, naming each.
-            skipped = [f"{e.vendor_name} {e.version}: refused, a git-deps "
-                       "label rules it out" for e in refused]
+            skipped = [f"{e.vendor_name} {e.version}: refused, a "
+                       "publisher's label rules it out" for e in refused]
             skipped += [f"{name}: could not be read ({reason})"
                         for name, reason in unreadable]
             if args.pr and results:
@@ -2773,12 +2668,14 @@ def run(args, parser):
 # migrations and load_config. The repository's normal update (`all`, or
 # git-vendored by name or by its repo) brings git-vendored to the target
 # version and installs everything with *that* version's code, so a defect
-# in this installer proper (version resolution, fetching vendors, manifests,
-# pull requests) cannot stop the update. Deliberately self-contained (stdlib
-# only): it calls nothing above this line, and has its own git-deps call,
-# tag listing, version pick, shallow clone and auth environment. The one
-# name above it that it uses is the flag _LABELS_NOT_CONSULTED_SAID, so the
-# "labels were not consulted" warning is printed once a run.
+# in this installer proper (fetching vendors, manifests, pull requests)
+# cannot stop the update. Deliberately self-contained (stdlib only): it
+# calls nothing above this line, and has its own tag listing, shallow clone
+# and auth environment. It resolves the target through the same functions
+# the installer proper uses, in the "Labels and overrides" section below
+# (find_override, read_labels, choose_version), which are self-contained
+# too: so a version a label rules out is refused here as there, and an
+# override is honoured here as there.
 
 HANDOVER_ENV = "GIT_VENDORED_HANDOVER"
 _HV_NAME = "git-vendored"
@@ -2923,28 +2820,6 @@ def _hv_fail(repo, what, detail):
     sys.exit(1)
 
 
-def _hv_pick(stdout, requested):
-    """X.Y.Z of the tag to hand over to, or None: highest vX.Y.Z, or exact."""
-    tags = set()
-    for line in stdout.splitlines():
-        parts = line.split("\t")
-        if len(parts) == 2 and parts[1].startswith("refs/tags/"):
-            tags.add(parts[1][len("refs/tags/"):].removesuffix("^{}"))
-    if requested != "latest":
-        bare = requested[1:] if requested.startswith("v") else requested
-        return bare if f"v{bare}" in tags else None
-    best = None
-    for tag in tags:
-        parts = tag[1:].split(".")
-        if (tag.startswith("v") and len(parts) == 3
-                and all(p.isdigit() for p in parts)):
-            key = tuple(int(p) for p in parts)
-            if best is None or key > best[0]:
-                best = (key, tag[1:])
-    return best[1] if best else None
-
-
-_HV_GIT_DEPS = ".vendored/pkg/git-deps/git-deps"
 _HV_COMMIT_FILE = ".vendored/manifests/git-vendored.commit"
 
 
@@ -2971,107 +2846,73 @@ def _hv_fetch_commit(url, sha, checkout, token):
     return result
 
 
-def _hv_ask(url, requested, token):
-    """git-deps's `resolve --json` answer for git-vendored: (answer, None).
-
-    As ask_git_deps, self-contained: the installed vendor git-deps, else
-    one on PATH; (None, why) when absent, unrunnable, not one JSON object
-    or not format 1. The token goes only in the environment.
-    """
-    exe = _HV_GIT_DEPS if os.path.isfile(_HV_GIT_DEPS) else shutil.which(
-        "git-deps")
-    if exe is None:
-        return None, f"not found (no {_HV_GIT_DEPS}, no git-deps on PATH)"
-    try:
-        result = subprocess.run(
-            [exe, "resolve", "--source", f"git:{url}", "--request", requested,
-             "--json"], capture_output=True, text=True,
-            env=_hv_git_env(token, url))
-    except OSError as e:
-        return None, f"could not be used ({exe} cannot be run: {e.strerror or e})"
-    try:
-        answer = json.loads(result.stdout)
-    except ValueError:
-        answer = None
-    if not isinstance(answer, dict):
-        return None, (f"could not be used ({exe} did not print one JSON "
-                      f"object, exit {result.returncode})")
-    if answer.get("format") != 1:
-        return None, (f"could not be used ({exe} answered format "
-                      f"{answer.get('format')!r}, this installer reads format 1)")
-    return answer, None
-
-
-def _hv_labels(answer, token):
-    """git-deps's labels of an answer, one `name: reason (fixed in X)` each."""
-    labels = answer.get("labels")
-    lines = []
-    for label in labels if isinstance(labels, list) else []:
-        if isinstance(label, dict):
-            text = (f"{label.get('name') or 'label'}: "
-                    f"{label.get('reason') or '(no reason given)'}")
-            if label.get("fixed_in"):
-                text += f" (fixed in {label['fixed_in']})"
-        else:
-            text = str(label)
-        lines.append("  " + _hv_scrub(text, token))
-    return lines
+def _hv_lines(labels, token):
+    """Labels as `  name: reason (fixed in X)` lines, the token scrubbed."""
+    return ["  " + _hv_scrub(label_text(label), token) for label in labels]
 
 
 def _hv_resolve(repo, url, requested, token, allow_labelled=False):
-    """(version, tag, sha) to hand over to, or None when git-deps is absent.
+    """(version, tag, sha) to hand over to; exits through _hv_fail.
 
-    sha is None except under an override (`"overridden": true`): then
-    version and tag are the override's ref and the commit sha is fetched.
-
-    Present: `ok` gives the version and tag; `unknown` and `error` exit
-    through _hv_fail with git-deps's message, never falling back to
-    resolving from tags alone. `finding` (a label rules the version out) is
-    refused the same way, naming the labels and --allow-labelled, unless
-    the version was named and --allow-labelled given: then it is handed
-    over to with the labels as warnings. For `latest` (every version ruled
-    out) the flag does not apply. Absent: prints, once a run, that labels
-    were not consulted, and returns None.
+    sha is None except under an override (GIT_DEPS_OVERRIDES naming
+    git-vendored, find_override): then the version is what the manifest
+    records for the ref and the commit sha is fetched; no label is
+    consulted. Otherwise the target is chosen from the tags and
+    git-vendored's labels (read_labels, choose_version): `latest` is the
+    newest version no label rules out; a named version a label rules out
+    is refused, naming the labels and --allow-labelled, unless
+    --allow-labelled is given (then handed over to with the labels as
+    warnings). For `latest` with every version ruled out the flag does not
+    apply. Labels that cannot be read are never skipped.
     """
-    global _LABELS_NOT_CONSULTED_SAID
-    answer, why = _hv_ask(url, requested, token)
-    if answer is None:
-        if not _LABELS_NOT_CONSULTED_SAID:
-            _LABELS_NOT_CONSULTED_SAID = True
-            print(f"::warning::git-deps {why}: labels were not consulted; "
-                  "resolving versions from tags alone")
-        return None
-    status = answer.get("status")
-    version, tag = answer.get("version"), answer.get("tag")
-    ref, sha = answer.get("override"), answer.get("sha")
-    if status == "ok" and answer.get("overridden") is True:
-        if isinstance(ref, str) and ref and isinstance(sha, str) and sha:
-            print(f"::warning::git-vendored: handing over to override {ref} "
-                  f"({sha}), not a release; labels not consulted")
-            return ref, ref, sha
-    elif status == "ok" and isinstance(version, str) and version \
-            and isinstance(tag, str) and tag:
-        return version, tag, None
-    error = _hv_scrub(str(answer.get("error") or ""), token)
-    if status == "finding":
-        labels = _hv_labels(answer, token)
-        if requested == "latest":
-            _hv_fail(repo, "find a version no label rules out of",
-                     "\n".join(labels))
-        if allow_labelled and isinstance(version, str) and version \
-                and isinstance(tag, str) and tag:
-            print(f"::warning::git-vendored {version} is ruled out by a "
-                  f"label; handing over to it because {_HV_ALLOW_LABELLED} "
-                  "was given:")
-            for line in labels:
-                print(f"::warning::{line}")
-            return version, tag, None
-        _hv_fail(repo, f"install version {requested} (ruled out by a label) of",
-                 "\n".join(labels + [
-                     f"To install it anyway, name it with --version "
-                     f"{requested} {_HV_ALLOW_LABELLED}. Nothing was changed."]))
-    _hv_fail(repo, f"resolve version {requested} (git-deps: {status}) of",
-             error)
+    found, why = find_override(_HV_NAME, url, token)
+    if why:
+        _hv_fail(repo, "use GIT_DEPS_OVERRIDES for", _hv_scrub(why, token))
+    if found:
+        ref, sha = found
+        print(f"::warning::git-vendored: handing over to override {ref} "
+              f"({sha}), not a release; labels not consulted")
+        return override_version(ref), ref, sha
+    listed = subprocess.run(["git", "ls-remote", "--tags", url],
+                            capture_output=True, text=True,
+                            env=_hv_git_env(token, url))
+    if listed.returncode != 0:
+        _hv_fail(repo, "list the tags of", _hv_scrub(listed.stderr, token))
+    labels, why = read_labels(url, token)
+    if labels is None:
+        _hv_fail(repo, f"read the labels ({LABELS_FILE}) of",
+                 _hv_scrub(why, token))
+    bare = requested
+    if requested != "latest" and requested.startswith("v"):
+        bare = requested[1:]
+    choice = choose_version(_parse_ls_remote(listed.stdout), labels, bare)
+    if choice.problem in ("no-tag", "no-versions"):
+        _hv_fail(repo, f"find version {requested} in", "")
+    if choice.problem == "all-labelled":
+        lines = []
+        for version, ruling in choice.passed:
+            lines += [f"{version}: {line.strip()}"
+                      for line in _hv_lines(ruling, token)]
+        _hv_fail(repo, "find a version no label rules out of",
+                 "\n".join("  " + line for line in lines))
+    if choice.problem == "labelled":
+        lines = _hv_lines(choice.ruling, token)
+        if not allow_labelled:
+            _hv_fail(repo, f"install version {requested} (ruled out by a "
+                     "label) of", "\n".join(lines + [
+                         f"To install it anyway, name it with --version "
+                         f"{requested} {_HV_ALLOW_LABELLED}. Nothing was "
+                         "changed."]))
+        print(f"::warning::git-vendored {choice.version} is ruled out by a "
+              f"label; handing over to it because {_HV_ALLOW_LABELLED} was "
+              "given:")
+        for line in lines:
+            print(f"::warning::{line}")
+    for version, ruling in choice.passed:
+        why = "; ".join(line.strip() for line in _hv_lines(ruling, token))
+        print(f"git-vendored: passed over {version} (newer than "
+              f"{choice.version}): {why}")
+    return choice.version, choice.tag, None
 
 
 def handover(argv=None):
@@ -3081,10 +2922,9 @@ def handover(argv=None):
     update (`all`, `git-vendored`, or git-vendored's repo), not when
     GIT_VENDORED_HANDOVER is set (it is set for the target's run, so there
     is no loop). The target version is the requested one (latest by
-    default), resolved through git-deps when it is present (so `latest` is
-    never a version a label rules out; any answer but `ok` exits non-zero
-    with git-deps's message) and from the tags alone when it is not; when
-    it is the installed version (and no --force) nothing is fetched.
+    default), resolved from git-vendored's tags and labels, or at an
+    override (_hv_resolve: `latest` is never a version a label rules out);
+    when it is the installed version (and no --force) nothing is fetched.
     Otherwise git-vendored is cloned at v<X.Y.Z> into a temporary
     directory outside the repository, its templates/install runs with the
     same arguments in this directory, the checkout is removed and its exit
@@ -3107,10 +2947,9 @@ def handover(argv=None):
     url = _hv_url(repo)
     if target not in ("all", _HV_NAME) and _hv_url(target) != url:
         return None
-    if "--pr" in argv and os.environ.get("GIT_DEPS_OVERRIDES"):
+    if "--pr" in argv and overrides_set():
         # As main()'s refuse_pr_under_override, before handing over: the
-        # target's installer may predate the rule. Only whether the
-        # variable is set is checked, never its value.
+        # target's installer may predate the rule. A non-empty value is set.
         print("::error::--pr is refused while GIT_DEPS_OVERRIDES is set: an "
               "override installs a vendor at an unreleased ref, for a test, "
               "and such an install is never proposed in a pull request.")
@@ -3122,21 +2961,8 @@ def handover(argv=None):
     if requested != "latest" and bare == installed and not force:
         return None
     token = _hv_token(bool(registry.get("private")))
-    picked = _hv_resolve(repo, url, requested, token, allow_labelled)
-    sha = None
-    if picked is not None:
-        version, tag, sha = picked
-    else:
-        listed = subprocess.run(["git", "ls-remote", "--tags", url],
-                                capture_output=True, text=True,
-                                env=_hv_git_env(token, url))
-        if listed.returncode != 0:
-            _hv_fail(repo, "list the tags of",
-                     _hv_scrub(listed.stderr, token))
-        version = _hv_pick(listed.stdout, requested)
-        if version is None:
-            _hv_fail(repo, f"find version {requested} in", "")
-        tag = f"v{version}"
+    version, tag, sha = _hv_resolve(repo, url, requested, token,
+                                    allow_labelled)
     if version == installed and not force and (
             sha is None or _hv_read(_HV_COMMIT_FILE) == sha):
         return None
@@ -3165,6 +2991,378 @@ def handover(argv=None):
     finally:
         shutil.rmtree(checkout, ignore_errors=True)
     sys.exit(code)
+
+
+
+# ── Labels and overrides ──────────────────────────────────────────────────
+#
+# How a version is chosen, by the installer proper (resolve_version) and by
+# the handover alike: from a source's version tags and the labels its
+# publisher wrote, unless GIT_DEPS_OVERRIDES names the source for this run.
+# git-vendored reads both itself: the labels file through git (one shallow
+# fetch of the source's default branch), the variable from the
+# environment. Stdlib only, and it uses nothing above the handover section
+# but the handover's own git helpers (_hv_git_env, _hv_scrub), so the
+# handover stays self-contained; the installer proper calls these too
+# (names resolve at run time).
+#
+# The labels file is git-semver's `git-deps.labels.json` at the root of the
+# source's default branch, format 1: {"format": 1, "versions": {"<tag>":
+# [{"name", "reason", "date", "commit", "fixed_in"?}, ...]}}. Keys are full
+# tag names (`vX.Y.Z`, or `<prefix>vX.Y.Z` for a component). `defect` and
+# `eol` rule a version out; any other name rules nothing out. Unknown
+# names, fields and top-level keys are kept and ignored; a format other
+# than 1 is refused. A source with no such file has no labels; one whose
+# file cannot be read is not installed (never resolved from tags alone).
+
+LABELS_FILE = "git-deps.labels.json"
+LABELS_FORMAT = 1
+RULES_OUT = ("defect", "eol")
+OVERRIDES_ENV = "GIT_DEPS_OVERRIDES"
+# url -> labels already read this run (each source's file is fetched once).
+_LABELS_READ = {}
+
+
+def _parse_ls_remote(stdout):
+    """Tag -> commit from `git ls-remote --tags` output.
+
+    For an annotated tag the peeled `refs/tags/X^{}` line gives the commit;
+    a lightweight tag's own sha is its commit.
+    """
+    tags = {}
+    peeled = {}
+    for line in stdout.splitlines():
+        parts = line.split("\t")
+        if len(parts) != 2 or not parts[1].startswith("refs/tags/"):
+            continue
+        sha, ref = parts[0].strip(), parts[1].strip()[len("refs/tags/"):]
+        if ref.endswith("^{}"):
+            peeled[ref[:-3]] = sha
+        else:
+            tags[ref] = sha
+    tags.update(peeled)
+    return tags
+
+
+def _parse_version(text):
+    """Return a version's numeric parts as a tuple, or None if not a version."""
+    parts = text.split(".")
+    if not parts or not all(p.isdigit() for p in parts):
+        return None
+    return tuple(int(p) for p in parts)
+
+
+def version_tags(tags, prefix=""):
+    """Version tags of one series: {version: (tag, commit)}.
+
+    A version tag is `<prefix>vX.Y.Z` or `<prefix>X.Y.Z` with numeric parts.
+    With no prefix (the vendor's root series), tags containing '/' are a
+    component's series (`<subdir>/vX.Y.Z`) and are left out. Tags that are
+    not versions (such as `latest`) are ignored. When both `vX` and `X`
+    exist, `vX` wins.
+    """
+    found = {}
+    for tag, commit in tags.items():
+        if not tag.startswith(prefix):
+            continue
+        rest = tag[len(prefix):]
+        if "/" in rest:
+            continue
+        bare = rest[1:] if rest.startswith("v") else rest
+        if _parse_version(bare) is None:
+            continue
+        if bare in found and not rest.startswith("v"):
+            continue
+        found[bare] = (tag, commit)
+    return found
+
+
+def _git_quiet(cmd, env):
+    """Run one git command, capturing its output."""
+    return subprocess.run(cmd, capture_output=True, text=True, env=env)
+
+
+def parse_labels(text):
+    """{tag: [label, ...]} from a labels file's text: (labels, None).
+
+    (None, why) when it is not valid JSON, not an object, its `format` is
+    not 1, or `versions` is not an object of lists of objects. Unknown
+    top-level keys and label fields are ignored.
+    """
+    try:
+        data = json.loads(text)
+    except ValueError as e:
+        return None, f"{LABELS_FILE} is not valid JSON ({e})"
+    if not isinstance(data, dict):
+        return None, f"{LABELS_FILE} is not a JSON object"
+    fmt = data.get("format")
+    if fmt != LABELS_FORMAT or isinstance(fmt, bool):
+        return None, (f"{LABELS_FILE} has format {fmt!r}; this installer "
+                      f"reads format {LABELS_FORMAT}")
+    versions = data.get("versions", {})
+    if not isinstance(versions, dict):
+        return None, f"{LABELS_FILE}: \"versions\" is not an object"
+    for tag, labels in versions.items():
+        if not (isinstance(labels, list)
+                and all(isinstance(label, dict) for label in labels)):
+            return None, (f"{LABELS_FILE}: the labels of {tag} are not a "
+                          "list of objects")
+    return versions, None
+
+
+def read_labels(url, token):
+    """A source's labels, {tag: [label, ...]}: (labels, None) or (None, why).
+
+    The one reader of a publisher's labels: `git-deps.labels.json` at the
+    root of `url`'s default branch, fetched with git (`git fetch --depth 1
+    <url> HEAD` into a temporary repository, removed afterwards) under the
+    same authorization the tag listing uses (the token as the URL's scoped
+    header, never in argv; every inherited header reset). No such file, or
+    no default branch, is no labels ({}). Read once a run per source. The
+    reason never holds the token.
+    """
+    if url in _LABELS_READ:
+        return _LABELS_READ[url], None
+    env = _hv_git_env(token, url)
+    scratch = tempfile.mkdtemp(prefix="gv-labels-")
+    try:
+        _git_quiet(["git", "init", "-q", scratch], env)
+        fetched = _git_quiet(["git", "-C", scratch, "fetch", "--depth", "1",
+                              "--quiet", url, "HEAD"], env)
+        if fetched.returncode != 0:
+            head = _git_quiet(["git", "ls-remote", url, "HEAD"], env)
+            if head.returncode != 0 or head.stdout.strip():
+                return None, (f"cannot fetch the default branch of {url}: "
+                              f"{_hv_scrub(fetched.stderr, token)}")
+            labels = {}  # no default branch, so no labels file
+        else:
+            listed = _git_quiet(["git", "-C", scratch, "ls-tree",
+                                 "--name-only", "FETCH_HEAD", "--",
+                                 LABELS_FILE], env)
+            if listed.stdout.strip() != LABELS_FILE:
+                labels = {}
+            else:
+                shown = _git_quiet(["git", "-C", scratch, "show",
+                                    f"FETCH_HEAD:{LABELS_FILE}"], env)
+                labels, why = parse_labels(shown.stdout)
+                if labels is None:
+                    return None, why
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    _LABELS_READ[url] = labels
+    return labels, None
+
+
+def ruling_labels(labels, tag):
+    """The labels of `tag` that rule it out (`defect`, `eol`)."""
+    return [label for label in labels.get(tag, [])
+            if label.get("name") in RULES_OUT]
+
+
+def label_text(label):
+    """One label as its publisher wrote it: `name: reason (fixed in X)`."""
+    if not isinstance(label, dict):
+        return str(label)
+    text = (f"{label.get('name') or 'label'}: "
+            f"{label.get('reason') or '(no reason given)'}")
+    if label.get("fixed_in"):
+        text += f" (fixed in {label['fixed_in']})"
+    return text
+
+
+# version, tag, commit: the choice (None when there is none). problem: None,
+# "no-tag" (the named version has no tag), "no-versions" (no version tags),
+# "labelled" (the named version is ruled out; ruling holds its labels) or
+# "all-labelled" (`latest`, and every version is ruled out). passed: for
+# `latest`, [(version, labels)] of each newer version passed over, newest
+# first (every version, for "all-labelled").
+Choice = collections.namedtuple(
+    "Choice", "version tag commit problem ruling passed",
+    defaults=(None, (), ()))
+
+
+def choose_version(tags, labels, requested, prefix=""):
+    """Choose a version from a source's tags and labels: a Choice.
+
+    `tags` is tag -> commit (_parse_ls_remote), `labels` what read_labels
+    gave. A version named (X) is tag `<prefix>vX` if it exists, else
+    `<prefix>X`; it is "labelled" when a label of that tag rules it out.
+    `latest` (or empty) is the highest version tag (version_tags) no label
+    rules out; the newer ones are `passed`.
+    """
+    if requested and requested != "latest":
+        for tag in (f"{prefix}v{requested}", f"{prefix}{requested}"):
+            if tag in tags:
+                ruling = ruling_labels(labels, tag)
+                return Choice(requested, tag, tags[tag],
+                              "labelled" if ruling else None, ruling)
+        return Choice(None, None, None, "no-tag")
+    versions = version_tags(tags, prefix)
+    if not versions:
+        return Choice(None, None, None, "no-versions")
+    passed = []
+    for version in sorted(versions, key=_parse_version, reverse=True):
+        tag, commit = versions[version]
+        ruling = ruling_labels(labels, tag)
+        if not ruling:
+            return Choice(version, tag, commit, None, (), passed)
+        passed.append((version, ruling))
+    return Choice(None, None, None, "all-labelled", (), passed)
+
+
+# ── Overrides for one run (GIT_DEPS_OVERRIDES) ────────────────────────────
+#
+# The value is a comma-separated list of `<name-or-source>=<ref>` pairs when
+# it contains `=` (each split on its last `=`), else the path of a JSON file
+# holding an object of strings. A key names a vendor by its name or by its
+# source URL, with or without a `git:` prefix. A 40-character lowercase hex
+# ref is a commit, confirmed by fetching it; any other ref is looked up with
+# `git ls-remote` as a tag (an annotated tag's commit), then as a branch. An
+# empty value is no value. An override installs at its commit, records the
+# ref and the sha, consults no label, and is never proposed (--pr is
+# refused while the value is non-empty).
+
+_SHA_DIGITS = set("0123456789abcdef")
+# (url, ref) -> sha already looked up this run.
+_OVERRIDE_SHAS = {}
+
+
+def overrides_set():
+    """True when GIT_DEPS_OVERRIDES has a value (empty is no value)."""
+    return bool(os.environ.get(OVERRIDES_ENV, "").strip())
+
+
+def parse_overrides(value):
+    """{key: ref} from a GIT_DEPS_OVERRIDES value: (overrides, None).
+
+    (None, why) for a malformed value: a pair without a key or a ref, a
+    file that cannot be read, is not valid JSON or is not an object of
+    non-empty strings. An empty value is {}.
+    """
+    value = (value or "").strip()
+    if not value:
+        return {}, None
+    overrides = {}
+    if "=" in value:
+        for pair in value.split(","):
+            key, sep, ref = pair.rpartition("=")
+            key, ref = key.strip(), ref.strip()
+            if not sep or not key or not ref:
+                return None, (f"{OVERRIDES_ENV}: {pair.strip()!r} is not a "
+                              "<name-or-source>=<ref> pair")
+            overrides[key] = ref
+        return overrides, None
+    try:
+        with open(value) as f:
+            data = json.load(f)
+    except OSError as e:
+        return None, (f"{OVERRIDES_ENV}: cannot read the file {value!r} "
+                      f"({e.strerror or e})")
+    except ValueError as e:
+        return None, f"{OVERRIDES_ENV}: {value!r} is not valid JSON ({e})"
+    if not isinstance(data, dict):
+        return None, f"{OVERRIDES_ENV}: {value!r} does not hold a JSON object"
+    for key, ref in data.items():
+        if not (isinstance(ref, str) and ref.strip() and key.strip()):
+            return None, (f"{OVERRIDES_ENV}: {value!r}: {key!r} is not a "
+                          "non-empty name or source with a non-empty ref "
+                          "string")
+        overrides[key.strip()] = ref.strip()
+    return overrides, None
+
+
+def override_matches(key, name, url):
+    """True when `key` names the vendor `name` whose source is `url`."""
+    bare = key[len("git:"):] if key.startswith("git:") else key
+    return bare == name or bare == url or _hv_url(bare) == url
+
+
+def override_ref(overrides, name, url):
+    """(key, ref) of the override naming this vendor, or None.
+
+    (None, why) when two keys name it with different refs.
+    """
+    found = [(key, ref) for key, ref in overrides.items()
+             if override_matches(key, name, url)]
+    if len({ref for _, ref in found}) > 1:
+        keys = ", ".join(key for key, _ in found)
+        return None, f"{OVERRIDES_ENV}: {keys} name {name} with different refs"
+    return (found[0] if found else None), None
+
+
+def resolve_override_ref(url, ref, token):
+    """The commit `ref` names in `url`: (sha, None) or (None, why).
+
+    A 40-character lowercase hex ref is a commit: it is fetched (`git
+    fetch --depth 1 <url> <sha>` into a temporary repository) to confirm
+    the source has it. Any other ref is a tag (an annotated tag's peeled
+    commit), else a branch, as `git ls-remote` lists them. A short sha is
+    neither, so it is not found.
+    """
+    if (url, ref) in _OVERRIDE_SHAS:
+        return _OVERRIDE_SHAS[(url, ref)], None
+    env = _hv_git_env(token, url)
+    if len(ref) == 40 and set(ref) <= _SHA_DIGITS:
+        scratch = tempfile.mkdtemp(prefix="gv-override-")
+        try:
+            _git_quiet(["git", "init", "-q", scratch], env)
+            fetched = _git_quiet(["git", "-C", scratch, "fetch", "--depth",
+                                  "1", "--quiet", url, ref], env)
+        finally:
+            shutil.rmtree(scratch, ignore_errors=True)
+        if fetched.returncode != 0:
+            return None, (f"{url} has no commit {ref}: "
+                          f"{_hv_scrub(fetched.stderr, token)}")
+        sha = ref
+    else:
+        listed = _git_quiet(["git", "ls-remote", url, f"refs/tags/{ref}",
+                             f"refs/tags/{ref}^{{}}", f"refs/heads/{ref}"],
+                            env)
+        if listed.returncode != 0:
+            return None, (f"cannot list the refs of {url}: "
+                          f"{_hv_scrub(listed.stderr, token)}")
+        refs = {}
+        for line in listed.stdout.splitlines():
+            parts = line.split("\t")
+            if len(parts) == 2:
+                refs[parts[1].strip()] = parts[0].strip()
+        sha = (refs.get(f"refs/tags/{ref}^{{}}")
+               or refs.get(f"refs/tags/{ref}")
+               or refs.get(f"refs/heads/{ref}"))
+        if not sha:
+            return None, (f"{url} has no tag or branch {ref} (a commit is "
+                          "named by its full 40-character sha)")
+    _OVERRIDE_SHAS[(url, ref)] = sha
+    return sha, None
+
+
+def override_version(ref):
+    """What an override records: the bare X.Y.Z for a vX.Y.Z tag, else ref."""
+    bare = ref[1:] if ref.startswith("v") else None
+    if bare and _parse_version(bare) is not None:
+        return bare
+    return ref
+
+
+def find_override(name, url, token):
+    """The override naming this vendor this run: (ref, sha), or None.
+
+    Reads GIT_DEPS_OVERRIDES (parse_overrides, override_ref) and looks the
+    ref up (resolve_override_ref): the one place both the installer and the
+    handover take an override from. (None, why) on a malformed value or a
+    ref the source does not have.
+    """
+    overrides, why = parse_overrides(os.environ.get(OVERRIDES_ENV, ""))
+    if overrides is None:
+        return None, why
+    found, why = override_ref(overrides, name, url)
+    if found is None:
+        return None, why
+    key, ref = found
+    sha, why = resolve_override_ref(url, ref, token)
+    if sha is None:
+        return None, f"{OVERRIDES_ENV}: {key}={ref}: {why}"
+    return (ref, sha), None
 
 
 if __name__ == "__main__":
