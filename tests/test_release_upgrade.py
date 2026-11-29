@@ -34,7 +34,8 @@ RELEASE_FILES = [
     "install.sh", "git-host.requires.json", "templates/install",
     "templates/check", "templates/remove", "templates/audit",
     "templates/feedback", "templates/config.json",
-    "templates/lib/vendor-helpers.sh",
+    "templates/lib/vendor-helpers.sh", "templates/update-vendored.sh",
+    "templates/remove-vendored.sh", "templates/jobs.json",
 ]
 
 TOOL_INSTALL_SH = """#!/bin/bash

@@ -5,6 +5,9 @@ load stubs
 
 RAW="https://raw.githubusercontent.com"
 HOST_REQUIRES=".vendored/pkg/git-vendored/git-host.requires.json"
+# The git-cicd jobs git-vendored ships, with their step scripts (gv-2792).
+SHIPPED_SCRIPTS=(update-vendored.sh remove-vendored.sh)
+SHIPPED_FILES=(update-vendored.sh remove-vendored.sh jobs.json)
 DEFAULT_REPO="mangimangi/git-vendored"
 REQUIRED=(install check remove feedback audit lib/vendor-helpers.sh)
 UNSORTED_MANIFEST=".vendored/install
@@ -14,6 +17,9 @@ UNSORTED_MANIFEST=".vendored/install
 .vendored/audit
 .vendored/lib/vendor-helpers.sh
 .vendored/pkg/git-vendored/git-host.requires.json
+.vendored/pkg/git-vendored/update-vendored.sh
+.vendored/pkg/git-vendored/remove-vendored.sh
+.vendored/pkg/git-vendored/jobs.json
 .github/workflows/install-vendored.yml
 .github/workflows/check-vendor.yml"
 SORTED_MANIFEST=".github/workflows/check-vendor.yml
@@ -24,6 +30,9 @@ SORTED_MANIFEST=".github/workflows/check-vendor.yml
 .vendored/install
 .vendored/lib/vendor-helpers.sh
 .vendored/pkg/git-vendored/git-host.requires.json
+.vendored/pkg/git-vendored/jobs.json
+.vendored/pkg/git-vendored/remove-vendored.sh
+.vendored/pkg/git-vendored/update-vendored.sh
 .vendored/remove"
 
 setup() {
@@ -152,7 +161,7 @@ run_install() {
     for w in install-vendored.yml check-vendor.yml; do
         assert_logged "curl [-fsSL] [$RAW/o/r/v1.2.3/templates/github/workflows/$w] [-o] [.github/workflows/$w]"
     done
-    [ "$(stub_calls curl)" -eq 10 ]
+    [ "$(stub_calls curl)" -eq 13 ]
 }
 
 @test "empty GH_TOKEN takes the curl path" {
@@ -160,7 +169,7 @@ run_install() {
     run_install 1.2.3 o/r
     [ "$status" -eq 0 ]
     [ "$(stub_calls gh)" -eq 0 ]
-    [ "$(stub_calls curl)" -eq 10 ]
+    [ "$(stub_calls curl)" -eq 13 ]
 }
 
 @test "GH_TOKEN set but gh not on PATH takes the curl path" {
@@ -168,7 +177,7 @@ run_install() {
     use_no_gh
     run_install 1.2.3 o/r
     [ "$status" -eq 0 ]
-    [ "$(stub_calls curl)" -eq 10 ]
+    [ "$(stub_calls curl)" -eq 13 ]
     [ "$(stub_calls gh)" -eq 0 ]
     [ "$(cat .vendored/install)" = "curl:$RAW/o/r/v1.2.3/templates/install" ]
     # curl in install.sh never sends an auth header
@@ -191,7 +200,7 @@ run_install() {
         assert_logged "gh [api] [repos/o/r/contents/templates/github/workflows/$w?ref=v1.2.3] [--jq] [.content]"
         [ "$(cat ".github/workflows/$w")" = "gh:templates/github/workflows/$w@v1.2.3" ]
     done
-    [ "$(stub_calls gh)" -eq 10 ]
+    [ "$(stub_calls gh)" -eq 13 ]
 }
 
 @test "gh path decodes multi-line base64 content byte for byte" {
@@ -272,7 +281,7 @@ run_install() {
     [ "$(cat .vendored/config.json)" = '{"mine": true}' ]
     [[ "$output" != *"Created .vendored/config.json"* ]]
     refute_logged_match "templates/config.json"
-    [ "$(stub_calls curl)" -eq 9 ]
+    [ "$(stub_calls curl)" -eq 12 ]
 }
 
 @test "config.json download failure exits nonzero (set -e)" {
@@ -696,5 +705,96 @@ make_gv_checkout() {
     export VENDOR_CHECKOUT=""
     run_install 1.2.3 o/r
     [ "$status" -eq 0 ]
-    [ "$(stub_calls curl)" -eq 10 ]
+    [ "$(stub_calls curl)" -eq 13 ]
+}
+
+# ── the git-cicd jobs git-vendored ships (gv-2792) ─────────────────────
+
+# expect_shipped <checkout>: the three files are installed under
+# .vendored/pkg/git-vendored/ with the checkout's content, the scripts
+# executable and jobs.json not, and all three listed in the manifest.
+expect_shipped() {
+    for f in "${SHIPPED_FILES[@]}"; do
+        cmp "$1/templates/$f" ".vendored/pkg/git-vendored/$f"
+        grep -qx ".vendored/pkg/git-vendored/$f" .vendored/manifests/git-vendored.files
+    done
+    for f in "${SHIPPED_SCRIPTS[@]}"; do
+        is_executable ".vendored/pkg/git-vendored/$f"
+    done
+    [ ! -x .vendored/pkg/git-vendored/jobs.json ]
+}
+
+@test "shipped jobs: a fresh install installs jobs.json and both step scripts, listed in the manifest" {
+    make_gv_checkout
+    export VENDOR_CHECKOUT="$CO" VENDOR_MANIFEST="$BATS_TEST_TMPDIR/m.files"
+    run_install 1.2.3 o/r
+    [ "$status" -eq 0 ]
+    for f in "${SHIPPED_FILES[@]}"; do
+        [[ "$output" == *"Downloading .vendored/pkg/git-vendored/$f..."* ]]
+        grep -qx ".vendored/pkg/git-vendored/$f" "$VENDOR_MANIFEST"
+    done
+    expect_shipped "$CO"
+}
+
+@test "shipped jobs: an upgrade from 0.3.1 adds them; the 0.3.1 files are still installed" {
+    git -C "$REPO_ROOT" rev-parse --verify --quiet "v0.3.1^{commit}" >/dev/null \
+        || skip "tag v0.3.1 is not in this checkout (CI fetches tags)"
+    OLD="$BATS_TEST_TMPDIR/gv-0.3.1"
+    mkdir -p "$OLD"
+    git -C "$REPO_ROOT" archive v0.3.1 | tar -x -C "$OLD"
+    run env PATH="$RUN_PATH" VENDOR_CHECKOUT="$OLD" bash "$OLD/install.sh" 0.3.1
+    [ "$status" -eq 0 ]
+    [ "$(cat .vendored/manifests/git-vendored.version)" = "0.3.1" ]
+    for f in "${SHIPPED_FILES[@]}"; do
+        [ ! -e ".vendored/pkg/git-vendored/$f" ]
+        ! grep -q "$f" .vendored/manifests/git-vendored.files
+    done
+    old_files="$(grep -v '^.github/' .vendored/manifests/git-vendored.files)"
+
+    make_gv_checkout
+    export VENDOR_CHECKOUT="$CO"
+    run_install 0.3.2
+    [ "$status" -eq 0 ]
+    [ "$(cat .vendored/manifests/git-vendored.version)" = "0.3.2" ]
+    expect_shipped "$CO"
+    while read -r f; do
+        [ -f "$f" ]
+        grep -qx "$f" .vendored/manifests/git-vendored.files
+    done <<<"$old_files"
+}
+
+@test "shipped jobs: an upgrade replaces changed copies and makes the scripts executable again" {
+    make_gv_checkout
+    mkdir -p .vendored/pkg/git-vendored
+    for f in "${SHIPPED_FILES[@]}"; do
+        echo old > ".vendored/pkg/git-vendored/$f"
+        chmod 644 ".vendored/pkg/git-vendored/$f"
+    done
+    export VENDOR_CHECKOUT="$CO"
+    run_install 1.2.3
+    [ "$status" -eq 0 ]
+    expect_shipped "$CO"
+}
+
+@test "shipped jobs: each file's download failure is fatal" {
+    for f in "${SHIPPED_FILES[@]}"; do
+        rm -rf .vendored .github
+        export CURL_FAIL="*/templates/$f"
+        run_install 1.0.0
+        [ "$status" -ne 0 ]
+        [[ "$output" != *"Done!"* ]]
+    done
+}
+
+@test "shipped jobs: a file missing from the checkout fails the install" {
+    for f in "${SHIPPED_FILES[@]}"; do
+        make_gv_checkout
+        rm "$CO/templates/$f"
+        rm -rf .vendored .github
+        export VENDOR_CHECKOUT="$CO"
+        run_install 1.2.3
+        [ "$status" -ne 0 ]
+        [[ "$output" == *"templates/$f not found in the git-vendored checkout"* ]]
+        rm -rf "$CO"
+    done
 }

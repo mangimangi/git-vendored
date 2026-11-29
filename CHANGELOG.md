@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.3.2] - 2026-11-29
+
+### Changed
+- gv-e1e6: owner's tools merge on green; manual remove-vendored job; update-vendored started, not scheduled (#181)
+- chore: install git-dev v0.2.0, git-vendored v0.3.1 (#180)
+
+### Added
+- gv-2792: **git-vendored ships its `update-vendored` and `remove-vendored` jobs.** `install.sh` installs `.vendored/pkg/git-vendored/jobs.json` (two jobs written as in a git-cicd config, both started, never scheduled, on `main`, each asking for `CICD_WRITE_TOKEN` only) and their step scripts `update-vendored.sh` and `remove-vendored.sh`, lists them in the manifest and so protects them. A repository that uses git-cicd takes the jobs with one include line instead of writing and keeping its own `ci/` scripts in step (README, "The jobs git-vendored ships"); one that wants its own schedule declares its own job with the shipped script as its step. Nothing in `.vendored/install` or `.vendored/remove` reads them, and a repository without git-cicd ignores them. A test validates `jobs.json` with git-cicd's own validation as an included file. This repository keeps its own `ci/update-vendored.sh`, `ci/remove-vendored.sh` and jobs until a release that ships them is installed here.
+
 ## [0.3.1] - 2026-11-29
 
 ### Changed

@@ -26,7 +26,7 @@ run_update() { run env PATH="$BIN" "$@" bash "$ROOT/ci/update-vendored.sh"; }
 
 first_line() { head -n 1 "$STUB_LOG"; }
 
-@test "no inputs (a cron run): all vendors, latest, --pr --deps=install" {
+@test "no inputs: all vendors, latest, --pr --deps=install" {
     run_update
     [ "$status" -eq 0 ]
     [ "$(first_line)" = "python3 [.vendored/install] [all] [--version] [latest] [--pr] [--deps=install]" ]

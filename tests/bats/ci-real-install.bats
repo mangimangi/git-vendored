@@ -21,6 +21,15 @@ setup() {
     # The candidate's install.sh: logs how it was run.
     cat > "$WORK/install.sh" <<'STUB'
 echo "install.sh [$*] checkout=$VENDOR_CHECKOUT cwd=$PWD" >> "$STUB_LOG"
+# The files it ships for git-cicd, unless a test leaves one out.
+pkg=.vendored/pkg/git-vendored
+mkdir -p "$pkg" .vendored/manifests
+for f in update-vendored.sh remove-vendored.sh jobs.json; do
+    [ "$f" = "${STUB_NOT_SHIPPED:-}" ] && continue
+    echo "# $f" > "$pkg/$f"
+    case "$f" in *.sh) [ -n "${STUB_NOT_EXECUTABLE:-}" ] || chmod +x "$pkg/$f" ;; esac
+    [ "$f" = "${STUB_NOT_LISTED:-}" ] || echo "$pkg/$f" >> .vendored/manifests/git-vendored.files
+done
 exit "${STUB_BOOTSTRAP_STATUS:-0}"
 STUB
     cat > "$BIN/git" <<'STUB'
@@ -331,6 +340,32 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     run_step STUB_BOOTSTRAP_STATUS=2
     [ "$status" -eq 1 ]
     ! logged "python3 [.vendored/install]"
+    no_scratch_left
+}
+
+@test "the bootstrap's shipped jobs file and step scripts are checked" {
+    local f
+    for f in update-vendored.sh remove-vendored.sh jobs.json; do
+        : > "$STUB_LOG"
+        run_step STUB_NOT_SHIPPED="$f"
+        [ "$status" -eq 1 ]
+        [[ "$output" == *"the bootstrap did not install .vendored/pkg/git-vendored/$f"* ]]
+        ! logged "python3 [.vendored/install]"
+        no_scratch_left
+    done
+}
+
+@test "a shipped file missing from the manifest fails the step" {
+    run_step STUB_NOT_LISTED=jobs.json
+    [ "$status" -eq 1 ]
+    [[ "$output" == *".vendored/pkg/git-vendored/jobs.json is not listed in .vendored/manifests/git-vendored.files"* ]]
+    no_scratch_left
+}
+
+@test "a shipped step script that is not executable fails the step" {
+    run_step STUB_NOT_EXECUTABLE=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"installed .vendored/pkg/git-vendored/update-vendored.sh not executable"* ]]
     no_scratch_left
 }
 

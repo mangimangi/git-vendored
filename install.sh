@@ -23,7 +23,9 @@
 #
 # Behavior:
 #   - Always updates: .vendored/install, .vendored/check, .vendored/remove,
-#     .vendored/pkg/git-vendored/git-host.requires.json
+#     .vendored/pkg/git-vendored/git-host.requires.json, and the git-cicd
+#     jobs git-vendored ships: .vendored/pkg/git-vendored/jobs.json with its
+#     step scripts update-vendored.sh and remove-vendored.sh
 #   - Installs workflow templates in .github/workflows/ on the bootstrap
 #     install only (no earlier git-vendored install), and not one whose job
 #     the repository's git-cicd config already runs; an upgrade never adds one
@@ -120,6 +122,20 @@ echo "Downloading .vendored/pkg/git-vendored/git-host.requires.json..."
 mkdir -p .vendored/pkg/git-vendored
 fetch_file "git-host.requires.json" ".vendored/pkg/git-vendored/git-host.requires.json"
 INSTALLED_FILES+=(".vendored/pkg/git-vendored/git-host.requires.json")
+
+# The git-cicd jobs git-vendored ships and their step scripts. A repository
+# that uses git-cicd takes them with an include line in its own config; no
+# git-vendored command reads them, and a repository without git-cicd ignores
+# them.
+for script in update-vendored.sh remove-vendored.sh; do
+    echo "Downloading .vendored/pkg/git-vendored/$script..."
+    fetch_file "templates/$script" ".vendored/pkg/git-vendored/$script"
+    chmod +x ".vendored/pkg/git-vendored/$script"
+    INSTALLED_FILES+=(".vendored/pkg/git-vendored/$script")
+done
+echo "Downloading .vendored/pkg/git-vendored/jobs.json..."
+fetch_file "templates/jobs.json" ".vendored/pkg/git-vendored/jobs.json"
+INSTALLED_FILES+=(".vendored/pkg/git-vendored/jobs.json")
 
 # Clean up old add/update scripts (merged into install)
 rm -f .vendored/add .vendored/update
