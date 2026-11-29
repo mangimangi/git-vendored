@@ -28,7 +28,7 @@ ci_setup() {
     unset CICD_WRITE_TOKEN CICD_READ_TOKEN VENDOR_PAT GH_TOKEN GITHUB_TOKEN
     local tool dir
     for tool in bash sh sed head mktemp rm mkdir cp chmod cat sha256sum tar gzip \
-                dirname basename env grep ln ls touch sort tr; do
+                dirname basename env grep ln ls touch sort tr cmp tail; do
         for dir in /usr/bin /bin /usr/local/bin; do
             if [ -x "$dir/$tool" ]; then
                 ln -s "$dir/$tool" "$BIN/$tool"

@@ -943,6 +943,32 @@ def require_on_default_branch(config, rev="HEAD"):
     return branch
 
 
+# ── Dependency overrides ────────────────────────────────────────────────────
+#
+# git-deps lets a run resolve a dependency to an unreleased ref through
+# GIT_DEPS_OVERRIDES. A version built or tested that way is not released:
+# every path that creates or pushes a version tag or creates a release first
+# asks require_no_override, which only checks that the variable is non-empty
+# (its value is neither parsed nor printed).
+
+OVERRIDES_VAR = "GIT_DEPS_OVERRIDES"
+
+
+def override_refusal():
+    """The refusal message while a dependency override is active, else None."""
+    if not os.environ.get(OVERRIDES_VAR):
+        return None
+    return (f"refusing to tag or release: a dependency override is active "
+            f"({OVERRIDES_VAR} is set); run again without {OVERRIDES_VAR}")
+
+
+def require_no_override():
+    """Raise SemverError while GIT_DEPS_OVERRIDES is set to a non-empty value."""
+    reason = override_refusal()
+    if reason:
+        raise SemverError(reason)
+
+
 def require_bump_tags_default_branch(config):
     """Before a bump that tags: HEAD on the default branch, checked out as it.
 
@@ -1143,6 +1169,7 @@ def cmd_bump(args):
     bump_type = args.bump_type or "patch"
 
     if not args.no_commit and not args.no_push:
+        require_no_override()
         require_bump_tags_default_branch(config)
 
     _, _, new_version, tag = bump_component(
@@ -1213,6 +1240,7 @@ def cmd_bump_all(args):
         return
 
     if not args.no_commit and not args.no_push:
+        require_no_override()
         require_bump_tags_default_branch(config)
 
     bumps = [  # list of (subdir, old_ver, new_ver, tag)
@@ -1255,6 +1283,7 @@ def cmd_tag(args):
     already exists (at any commit), it is skipped — this is the expected case
     in a monorepo where only the bumped component has a new version.
     """
+    require_no_override()
     config = load_config(args.config)
     subdir = getattr(args, "subdir", None)
 

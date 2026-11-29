@@ -2797,6 +2797,54 @@ class TestMaybeReexec:
             assert "--post-install-only" in argv
             assert str(on_disk) in argv[1]
 
+    def _differing(self, tmp_repo, monkeypatch):
+        on_disk = tmp_repo / ".vendored" / "install"
+        on_disk.write_text("#!/usr/bin/env python3\n# OLD installed")
+        running = tmp_repo / "running_install"
+        running.write_text("#!/usr/bin/env python3\n# NEW, handed over")
+        monkeypatch.setattr(inst, "__file__", str(running))
+        monkeypatch.setattr("sys.argv", ["install", "all"])
+        return on_disk
+
+    def test_no_reexec_under_handover(self, tmp_repo, monkeypatch):
+        """gv-27ec: the handed-over installer never re-execs the old one."""
+        self._differing(tmp_repo, monkeypatch)
+        monkeypatch.setenv(inst.HANDOVER_ENV, "0.2.1")
+        with patch("os.execv") as mock_execv:
+            inst._maybe_reexec()
+            inst._maybe_reexec(None)
+            mock_execv.assert_not_called()
+
+    def test_no_reexec_when_the_install_left_it_unchanged(self, tmp_repo,
+                                                          monkeypatch):
+        """Another vendor's install did not write .vendored/install."""
+        monkeypatch.delenv(inst.HANDOVER_ENV, raising=False)
+        self._differing(tmp_repo, monkeypatch)
+        before = inst._coordinator_hash()
+        with patch("os.execv") as mock_execv:
+            inst._maybe_reexec(before)
+            mock_execv.assert_not_called()
+
+    def test_reexec_when_the_install_wrote_it(self, tmp_repo, monkeypatch):
+        monkeypatch.delenv(inst.HANDOVER_ENV, raising=False)
+        on_disk = self._differing(tmp_repo, monkeypatch)
+        before = inst._coordinator_hash()
+        on_disk.write_text("#!/usr/bin/env python3\n# written by install.sh")
+        with patch("os.execv") as mock_execv:
+            inst._maybe_reexec(before)
+            mock_execv.assert_called_once()
+
+    def test_reexec_when_the_install_created_it(self, tmp_repo, monkeypatch):
+        monkeypatch.delenv(inst.HANDOVER_ENV, raising=False)
+        on_disk = self._differing(tmp_repo, monkeypatch)
+        on_disk.unlink()
+        before = inst._coordinator_hash()
+        assert before is None
+        on_disk.write_text("#!/usr/bin/env python3\n# written by install.sh")
+        with patch("os.execv") as mock_execv:
+            inst._maybe_reexec(before)
+            mock_execv.assert_called_once()
+
     def test_no_reexec_when_same_file(self, tmp_repo, monkeypatch):
         """If running script IS the on-disk file, no re-exec."""
         on_disk = tmp_repo / ".vendored" / "install"
@@ -3893,6 +3941,44 @@ class TestPullRequestWorkflowFiles:
         out = capsys.readouterr()
         assert PAT not in out.out + out.err
 
+    @patch("vendored_install.subprocess.run")
+    def test_write_token_pushes_without_workflow_files(self, mock_run,
+                                                       make_config,
+                                                       monkeypatch):
+        """gv-27ec: every push uses the write token, workflows or not.
+
+        A push with the checkout's GITHUB_TOKEN to an install branch whose
+        pull request already exists is made as github-actions[bot] and
+        starts no checks on the new head.
+        """
+        monkeypatch.setenv("CICD_WRITE_TOKEN", PAT)
+        make_config({"vendors": {"tool": SAMPLE_VENDOR}})
+        mock_run.side_effect = self._mock(workflow_files=[])
+
+        inst.create_pull_request(self._results("tool"))
+        push = [c for c in mock_run.call_args_list if "push" in c[0][0]
+                and "get-url" not in c[0][0]]
+        assert len(push) == 1
+        env = push[0][1]["env"]
+        assert env is not None
+        values = [env[f"GIT_CONFIG_VALUE_{i}"]
+                  for i in range(int(env["GIT_CONFIG_COUNT"]))]
+        assert values[-1] == inst._auth_header(PAT)
+
+    @patch("vendored_install.subprocess.run")
+    def test_without_write_token_pushes_with_the_checkout(self, mock_run,
+                                                          make_config,
+                                                          monkeypatch):
+        monkeypatch.delenv("CICD_WRITE_TOKEN", raising=False)
+        make_config({"vendors": {"tool": SAMPLE_VENDOR}})
+        mock_run.side_effect = self._mock(workflow_files=[])
+
+        inst.create_pull_request(self._results("tool"))
+        push = [c for c in mock_run.call_args_list if "push" in c[0][0]
+                and "get-url" not in c[0][0]]
+        assert len(push) == 1
+        assert push[0][1]["env"] is None
+
     def test_auth_header_is_basic_x_access_token(self):
         import base64
         header = inst._auth_header(PAT)
@@ -3969,6 +4055,12 @@ class TestPullRequestWorkflowFiles:
         assert len(push) == 2
         assert push[1] == ["git", "push", "--force-with-lease", "-u", "origin",
                            "chore/install-git-cicd-v0.0.4"]
+        # The retry, without the workflow files, is made with the token too.
+        retry = [c for c in mock_run.call_args_list
+                 if c[0][0][:2] == ["git", "push"]][1]
+        env = retry[1]["env"]
+        assert env[f"GIT_CONFIG_VALUE_{int(env['GIT_CONFIG_COUNT']) - 1}"] \
+            == inst._auth_header(PAT)
         body = self._body(mock_run)
         assert "### Workflow files not included" in body
         assert "git-cicd generate" in body
