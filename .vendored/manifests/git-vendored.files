@@ -4,4 +4,7 @@
 .vendored/install
 .vendored/lib/vendor-helpers.sh
 .vendored/pkg/git-vendored/git-host.requires.json
+.vendored/pkg/git-vendored/jobs.json
+.vendored/pkg/git-vendored/remove-vendored.sh
+.vendored/pkg/git-vendored/update-vendored.sh
 .vendored/remove

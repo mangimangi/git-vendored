@@ -2509,7 +2509,7 @@ def job_rows(config, decision, results, root=None, repo=None):
     return rows
 
 
-def verdict_line(rows, decision, workflow_ok):
+def verdict_line(rows, decision, workflow_ok, local=False):
     total = len(rows)
     needed = [r for r in rows if r["state"] != "not needed"]
     counts = {}
@@ -2539,6 +2539,10 @@ def verdict_line(rows, decision, workflow_ok):
                 reasons.append(r["detail"])
         why = "; ".join(reasons) if reasons else "no jobs are declared"
         text = f"{word} - 0 of {total} jobs needed: {why}"
+        if local:
+            text = (f"{word} - nothing was run: "
+                    + (nothing_run_reason(decision) if rows
+                       else "no jobs are declared"))
     else:
         parts = [f"{len(needed)} of {total} jobs needed"]
         for state in ("passed", "failed", "could not run"):
@@ -2752,9 +2756,10 @@ def failed_jobs(rows):
 
 
 def report(config, root, decision, results, workflow=None, setup_note=False,
-           out=None, rows_out=None):
+           out=None, rows_out=None, local=False):
     """Print the report, append it to GITHUB_STEP_SUMMARY when set, and
-    return (passed, verdict line). rows_out, a list, receives the rows."""
+    return (passed, verdict line). rows_out, a list, receives the rows.
+    local (git-cicd check) words a verdict that ran nothing plainly."""
     out = out or sys.stdout
     if workflow is None:
         workflow = verify_workflow(config, root)
@@ -2764,7 +2769,7 @@ def report(config, root, decision, results, workflow=None, setup_note=False,
     rows = job_rows(config, decision, results, root=root, repo=repo)
     if rows_out is not None:
         rows_out.extend(rows)
-    passed, verdict = verdict_line(rows, decision, workflow_ok)
+    passed, verdict = verdict_line(rows, decision, workflow_ok, local=local)
     header = header_text(repo, short_head(root, (decision or {}).get("head")))
     notes = (decision or {}).get("ignored")
     notes = [str(n) for n in notes] if isinstance(notes, list) else []
@@ -2852,12 +2857,17 @@ def default_base(root, target):
 def check(config, root, target=None, source=None, base=None, head=None,
           job=None, force=False, setup=False):
     """Decide, run the needed jobs one after another, report. Return the
-    exit code (0 passed, 1 failed)."""
-    if force and not job:
-        raise UsageError("--force needs --job NAME")
-    if job is not None and job not in config["jobs"]:
-        raise UsageError(f"unknown job {job!r} (declared: "
-                         f"{', '.join(config['jobs']) or 'none'})")
+    exit code (0 passed, 1 failed).
+
+    job is None (every job) or a list of job names (exactly those are
+    considered). With force, every considered job of the open trigger runs
+    whatever its branches and its paths say, and the report says so on a
+    line of its own."""
+    selected = list(dict.fromkeys(job or []))
+    for name in selected:
+        if name not in config["jobs"]:
+            raise UsageError(f"unknown job {name!r} (declared: "
+                             f"{', '.join(config['jobs']) or 'none'})")
     source = source or default_source(root)
     target, origin = check_target(root, source, target)
     print(f"git-cicd check: target {target} (from {origin}; pass --target "
@@ -2870,15 +2880,18 @@ def check(config, root, target=None, source=None, base=None, head=None,
     files, diff_error = changed_files(root, base_sha, head_sha)
     decision = decide(config, root, "open", target, source, base_sha,
                       head_sha, files=files, diff_error=diff_error)
-    if job is not None:
-        for d in decision["jobs"]:
-            if d["name"] != job:
-                d.update(needed=False, reason=f"not selected (--job {job})")
-            elif force and not d["needed"] and d["reason"] in (
-                    "no changed file matches paths",
-                    "only needs_nothing files changed"):
-                d.update(needed=True, reason="forced with --force (paths "
-                                             "ignored)")
+    picked = ", ".join(f"--job {n}" for n in selected)
+    for d in decision["jobs"]:
+        if selected and d["name"] not in selected:
+            d.update(needed=False, reason=f"not selected ({picked})")
+        elif (force and not d["needed"]
+              and "open" in config["jobs"][d["name"]]["on"]):
+            d.update(needed=True, reason="forced with --force (branches "
+                                         "and paths not applied)")
+    if force:
+        decision.setdefault("ignored", []).append(
+            "--force: branches and paths were not applied, so this verdict "
+            "is not the one the host would compute")
     print(format_decision(decision), flush=True)
 
     facts = {"trigger": "open", "target": target, "source": source,
@@ -2889,8 +2902,35 @@ def check(config, root, target=None, source=None, base=None, head=None,
                                 files=files or [])
     print("", flush=True)
     passed, _ = report(config, root, decision, results,
-                       setup_note=not setup)
+                       setup_note=not setup, local=True)
     return 0 if passed else 1
+
+
+def nothing_run_reason(decision):
+    """Why a local check ran no job, in plain words, naming --force when a
+    job of the trigger was left out by its branches or its paths."""
+    target = decision.get("target")
+    considered = [d for d in decision["jobs"]
+                  if not d["reason"].startswith(("not selected (",
+                                                 "not an open job"))]
+    if not considered:
+        some = any(d["reason"].startswith("not selected (")
+                   for d in decision["jobs"])
+        return f"no {'selected ' if some else ''}job runs on open"
+    hint = " (run with --force to run them anyway)"
+    branch_reason = f"target {target} does not match branches"
+    if all(d["reason"] == branch_reason for d in considered):
+        return f"no job is for target {target}" + hint
+    reasons = []
+    for d in considered:
+        if d["reason"] == branch_reason:
+            continue
+        text = {"no changed file matches paths":
+                "no changed file matches a job's paths"}.get(d["reason"],
+                                                            d["reason"])
+        if text not in reasons:
+            reasons.append(text)
+    return "; ".join(reasons) + hint
 
 
 # ── Start (a manual run, in this repository or another) ─────────────────────
@@ -3443,10 +3483,14 @@ def build_parser():
     p.add_argument("--base", help="base revision (default: origin/<target> "
                    "if it exists, else <target>)")
     p.add_argument("--head", help="head revision (default: HEAD)")
-    p.add_argument("--job", metavar="NAME", help="run only this job (still "
-                   "bound by its branches and the decision)")
+    p.add_argument("--job", metavar="NAME", action="append",
+                   help="consider only this job; give it more than once for "
+                        "several (without --force each is still bound by "
+                        "its branches and paths)")
     p.add_argument("--force", action="store_true",
-                   help="with --job: run it regardless of its paths")
+                   help="run the jobs (with --job: those jobs) whatever "
+                        "their branches and paths say; the report says "
+                        "they were not applied")
     p.add_argument("--setup", action="store_true",
                    help="run setup scripts (they install things for real)")
 
