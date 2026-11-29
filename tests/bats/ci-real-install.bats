@@ -124,6 +124,22 @@ case "$1" in
                     # The released installer hands over to the commit under
                     # test, which installs itself.
                     sha="${GIT_DEPS_OVERRIDES##*=}"
+                    if [ "$(cat "$m.version" 2>/dev/null)" = "$sha" ] \
+                        && [ "$(cat "$m.commit" 2>/dev/null)" = "$sha" ]; then
+                        # Already at the override (output_results in
+                        # templates/install): skipped, and results= lists
+                        # only the vendors the run changed.
+                        [ -n "${STUB_NOOP_SILENT:-}" ] \
+                            || echo "git-vendored: already at override $sha ($sha), skipping"
+                        if [ -n "${STUB_NOOP_REPORTS:-}" ]; then
+                            echo "results=[{\"vendor\": \"git-vendored\", \"new_version\": \"$sha\", \"changed\": true}]"
+                            echo "changed_count=1"
+                        else
+                            echo "results=[]"
+                            echo "changed_count=0"
+                        fi
+                        exit 0
+                    fi
                     echo "::warning::git-vendored: handing over to override $sha ($sha), not a release; labels not consulted"
                     if [ -f .vendored/manifests/no-such-vendor.registry ]; then
                         # The unreadable case: the others update, the run
@@ -436,6 +452,26 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     [[ "$output" == *"git-vendored 0.2.3 with git-deps 0.2.0 upgraded to $CHECKOUT_SHA"* ]]
     [[ "$output" == *"the upgraded installer installed again and never ran git-deps"* ]]
     [[ "$output" == *"anonymous run, case legacy, passed"* ]]
+}
+
+@test "legacy: the second all finds git-vendored at the override and reports nothing for it" {
+    run_step
+    [ "$status" -eq 0 ]
+    [ "$(grep -c "all overrides=https://github.com/mangimangi/git-vendored.git=$CHECKOUT_SHA" "$STUB_LOG")" -ge 2 ]
+    [[ "$output" == *"the upgraded installer installed again and never ran git-deps"* ]]
+}
+
+@test "legacy: a second all that skips git-vendored without saying so fails the step" {
+    run_step STUB_NOOP_SILENT=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"expected in the output: git-vendored: already at override $CHECKOUT_SHA ($CHECKOUT_SHA), skipping"* ]]
+    [[ "$output" == *"case legacy, failed"* ]]
+}
+
+@test "legacy: a second all that reports an unchanged git-vendored fails the step" {
+    run_step STUB_NOOP_REPORTS=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"git-vendored was reported at '$CHECKOUT_SHA' by an update that found it current"* ]]
 }
 
 @test "legacy: an installer that runs git-deps fails the step" {
