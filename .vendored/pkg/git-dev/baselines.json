@@ -10,7 +10,21 @@
       "git-vendored": "latest",
       "git-semver": "latest",
       "git-cicd": "latest",
-      "git-deps": "latest"
+      "git-deps": "latest",
+      "registered": true
+    },
+    "previous": {
+      "git-vendored": "previous",
+      "git-semver": "previous",
+      "git-cicd": "previous",
+      "git-deps": "previous",
+      "registered": true
+    },
+    "tools-2026-11-28": {
+      "git-vendored": "0.1.0",
+      "git-semver": "0.3.0",
+      "git-cicd": "0.4.0",
+      "registered": true
     },
     "consumers-2026-11": {
       "git-vendored": "0.0.31",

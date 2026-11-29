@@ -6,5 +6,6 @@
   ],
   "allowed": [
     ".vendored/configs/git-dev.json"
-  ]
+  ],
+  "private": true
 }
