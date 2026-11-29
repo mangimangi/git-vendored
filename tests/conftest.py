@@ -21,6 +21,20 @@ Network: every test runs with GIT_ALLOW_PROTOCOL=file, so git reads only
 local repositories (the ``vendor_repo`` fixture's file:// URLs) and a test
 that would reach a real host fails.
 
+git-deps: the installer asks the git-deps installed in the repository it
+runs in (.vendored/pkg/git-deps/git-deps, relative to the current directory),
+else one on PATH. So no test may see the git-deps of this checkout or of the
+machine: whether either exists must not change a result. Every test starts
+with git-deps absent: in an empty current directory of its own, and with
+every PATH directory that holds a git-deps removed from PATH (for the
+installer in-process and for every program a test starts). A test that wants
+a git-deps asks for one it controls: ``git_deps_stub`` (installed under the
+directory it chdirs to, or in front of PATH) or ``real_git_deps``. The
+``GIT_DEPS_TRIPWIRE`` test (tests/test_git_deps_control.py) runs the
+resolution tests in a copy of the checkout with a git-deps planted at
+.vendored/pkg/git-deps/git-deps and on PATH that fails loudly when called, so
+a test that reaches an ambient git-deps fails.
+
 CI marker: GITHUB_ACTIONS is set in CI, and the installer's --pr mode refuses
 to run there without a write token. Each test starts without it, so a test
 behaves the same locally and in CI; a test of the CI behaviour sets it.
@@ -56,6 +70,47 @@ def _no_ambient_tokens(monkeypatch):
     # git may only read local repositories: a test that would reach a real
     # host (an owner/repo shorthand means github.com) fails instead.
     monkeypatch.setenv("GIT_ALLOW_PROTOCOL", "file")
+
+
+def path_without_git_deps(path, mirrors):
+    """`path` (a PATH value) with no git-deps on it, and every other program.
+
+    A directory that holds a git-deps is replaced by a mirror of it under
+    `mirrors`: a symlink to each of its entries but git-deps, so python3,
+    git and the rest stay on PATH.
+    """
+    dirs = []
+    for d in path.split(os.pathsep):
+        if not (d and os.path.lexists(os.path.join(d, "git-deps"))):
+            dirs.append(d)
+            continue
+        mirror = mirrors / f"{len(dirs)}-{Path(d).name or 'root'}"
+        mirror.mkdir()
+        for entry in os.listdir(d):
+            if entry != "git-deps":
+                (mirror / entry).symlink_to(os.path.join(d, entry))
+        dirs.append(str(mirror))
+    return os.pathsep.join(dirs)
+
+
+@pytest.fixture(scope="session")
+def _path_without_git_deps(tmp_path_factory):
+    """The session's PATH without git-deps (computed once)."""
+    return path_without_git_deps(os.environ.get("PATH", ""),
+                                 tmp_path_factory.mktemp("path-mirrors"))
+
+
+@pytest.fixture(autouse=True)
+def _no_ambient_git_deps(monkeypatch, tmp_path_factory, _path_without_git_deps):
+    """Each test starts with git-deps absent, wherever the suite runs.
+
+    The current directory is an empty one (so no installed
+    .vendored/pkg/git-deps/git-deps of this checkout is found), and no PATH
+    directory holds a git-deps. A test wanting one uses ``git_deps_stub`` or
+    ``real_git_deps``, which run after this fixture.
+    """
+    monkeypatch.chdir(tmp_path_factory.mktemp("cwd"))
+    monkeypatch.setenv("PATH", _path_without_git_deps)
 
 
 COVERAGE_ENV_VARS = ("COVERAGE_PROCESS_START", "GIT_VENDORED_ROOT", "COVERAGE_RCFILE")
