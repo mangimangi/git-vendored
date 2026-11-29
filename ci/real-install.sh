@@ -61,7 +61,10 @@
 #              and one first on PATH are replaced by tripwires, and the
 #              candidate installs again (`.vendored/install $VENDOR_NAME
 #              --version $UPDATE_VERSION`, then `all` under the override):
-#              both succeed and the tripwire is never run.
+#              both succeed and the tripwire is never run. That second
+#              `all` finds git-vendored already at the override ("already
+#              at override <sha> (<sha>), skipping"), so only its manifests
+#              are checked: results= lists only the vendors a run changed.
 #   remove   - the candidate bootstrapped, $VENDOR_SPEC installed and
 #              committed, then on branch chore/remove-$VENDOR_NAME
 #              `.vendored/remove $VENDOR_NAME --force` (which names that
@@ -331,6 +334,21 @@ expect_gv() {
     [ "$have" = "$1" ] || fail "git-vendored was reported at '$have', its manifest says $1"
 }
 
+# expect_gv_unchanged <version> <commit> <log>: after an update that found
+# git-vendored already there: its manifests, the installer's "already at"
+# line, and no new version reported for it (results= lists only the
+# vendors an update changed, so an unchanged git-vendored is not in it).
+expect_gv_unchanged() {
+    local have
+    have="$(cat "$GV_MANIFEST.version" 2>/dev/null || true)"
+    [ "$have" = "$1" ] || fail "git-vendored is at '$have', expected $1"
+    have="$(cat "$GV_MANIFEST.commit" 2>/dev/null || true)"
+    [ "$have" = "$2" ] || fail "git-vendored's commit is '$have', expected $2"
+    expect_in "$3" "git-vendored: already at override $1 ($2), skipping"
+    have="$(reported_version "$3")"
+    [ -z "$have" ] || fail "git-vendored was reported at '$have' by an update that found it current"
+}
+
 install_git_deps() {
     python3 .vendored/install "$GIT_DEPS_SPEC" --version "$GIT_DEPS_VERSION"
     [ -x "$GIT_DEPS" ] || fail "$GIT_DEPS is not installed"
@@ -425,7 +443,7 @@ case_legacy() {
     check_installed "$UPDATE_VERSION"
     GIT_DEPS_OVERRIDES="$GV_URL=$sha" run_logged "$log" python3 .vendored/install all \
         || fail "all under the override after the upgrade failed"
-    expect_gv "$sha" "$sha" "$log"
+    expect_gv_unchanged "$sha" "$sha" "$log"
     [ ! -e .git/git-deps-ran ] \
         || fail "the upgraded installer ran git-deps: $(cat .git/git-deps-ran)"
     echo "real-install: the upgraded installer installed again and never ran git-deps"
