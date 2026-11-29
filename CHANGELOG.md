@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.3] - 2026-11-29
+
+**A private vendor stays private, and one vendor that cannot be read no longer stops the update for every vendor.**
+
+- **The private flag is kept.** Adding a vendor with the private flag (`--private`, `VENDORED_PRIVATE=true`, or the `update-vendored` job's `private` input) now writes `"private": true` into that vendor's registry (`.vendored/manifests/<vendor>.registry`). Before, the flag was used for that one run and then forgotten, so the next update read the vendor without the read token and the host answered "not found". Updating one existing vendor by name (or by its repo) with the private flag now sets it too, also when the vendor is already current. A repository whose private vendor lost the flag is repaired by one run of the update for that vendor with the flag: `.vendored/install <vendor> --private`, or the `update-vendored` job with `vendor=<vendor>` and `private=true`. Without the flag an existing value is kept, and an absent one stays absent. `"private": true` in `.vendored/configs/<vendor>.json` has no effect: the key belongs in the registry.
+- **`install all` goes on past a vendor it cannot read.** When a vendor's version cannot be resolved (git-deps cannot read it, the tags cannot be listed, the version has no tag), the vendor cannot be fetched, or a private vendor has no read token, `all` prints the error as before plus one line saying that a "not found" answer usually means a private repository and how to mark it. It then installs every other vendor that has an update (git-vendored included), opens their pull request with `--pr`, and exits non-zero at the end, naming each vendor it could not read. The pull request body lists the skipped vendors and why (this includes a version a label refused). An update for one named vendor that cannot be read fails as before.
+- The `real-install` job gains a case: the newest release, with git-semver at an older version and one vendor whose URL cannot be read. `all` to the commit under test must update git-semver and git-vendored and fail, naming the other vendor.
+
 ## 0.2.1
 
 **0.2.0 could not be reached by the update job from a registered 0.1.0. This version can.**

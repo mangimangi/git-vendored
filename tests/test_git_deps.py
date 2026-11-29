@@ -525,7 +525,8 @@ class TestLabelled:
         self._two_vendors(vendor_repo, adopter, git_deps_stub, monkeypatch)
         capsys.readouterr()
         prs = []
-        monkeypatch.setattr(inst, "create_pull_request", prs.append)
+        monkeypatch.setattr(inst, "create_pull_request",
+                            lambda *a: prs.append(a))
         with pytest.raises(SystemExit) as exc:
             _main(monkeypatch, "all", "--version", "1.1.0")
         assert exc.value.code == 1
@@ -543,12 +544,15 @@ class TestLabelled:
                                                   capsys):
         self._two_vendors(vendor_repo, adopter, git_deps_stub, monkeypatch)
         prs = []
-        monkeypatch.setattr(inst, "create_pull_request", prs.append)
+        monkeypatch.setattr(inst, "create_pull_request",
+                            lambda *a: prs.append(a))
         with pytest.raises(SystemExit) as exc:
             _main(monkeypatch, "all", "--version", "1.1.0", "--pr")
         assert exc.value.code == 1
-        (results,) = prs
+        ((results, skipped),) = prs
         assert [r["vendor"] for r in results] == ["other"]
+        assert skipped == ["tool 1.1.0: refused, a git-deps label rules "
+                           "it out"]
         assert "tool 1.1.0 was refused" in capsys.readouterr().out
 
     def test_all_every_vendor_refused(self, vendor_repo, adopter,
@@ -557,7 +561,8 @@ class TestLabelled:
                                         monkeypatch)
         git_deps_stub({"*": finding(None, None, ("defect", "x", None))})
         prs = []
-        monkeypatch.setattr(inst, "create_pull_request", prs.append)
+        monkeypatch.setattr(inst, "create_pull_request",
+                            lambda *a: prs.append(a))
         with pytest.raises(SystemExit) as exc:
             _main(monkeypatch, "all", "--pr")
         assert exc.value.code == 1

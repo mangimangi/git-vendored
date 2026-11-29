@@ -71,6 +71,15 @@
 #              leaves git-vendored at $FIRST_RELEASE: then the case asserts
 #              exactly that known result and says so, so it cannot pass for
 #              another reason.
+#   unreadable - one unreadable vendor does not stop `all` (gv-b54a). The
+#              newest release, registered as in `upgrade`, with git-deps,
+#              $VENDOR_SPEC at $INSTALL_VERSION (a real vendor with an
+#              update) and $UNREADABLE_NAME, registered with a URL that
+#              cannot be read ($UNREADABLE_URL). `.vendored/install all`
+#              with git-vendored overridden to the commit under test must
+#              exit non-zero, update git-vendored to that commit and
+#              $VENDOR_NAME past $INSTALL_VERSION, and name
+#              $UNREADABLE_NAME with the hint on marking a private vendor.
 #
 # The cases run once with no token (GH_TOKEN, GITHUB_TOKEN, CICD_READ_TOKEN,
 # CICD_WRITE_TOKEN and VENDOR_PAT unset), then, when the job's declared
@@ -98,6 +107,10 @@ FIRST_RELEASE="0.1.0"
 # $FIRST_RELEASE, `all` to it leaves git-vendored at $FIRST_RELEASE.
 KNOWN_STUCK="0.2.0"
 GV_MANIFEST=".vendored/manifests/git-vendored"
+# A vendor whose repository does not exist: reading it fails as reading a
+# private one without its token does ("not found").
+UNREADABLE_NAME="no-such-vendor"
+UNREADABLE_URL="https://github.com/mangimangi/git-vendored-real-install-no-such-repo.git"
 
 CHECKOUT="$(pwd)"
 CANDIDATE="$(cat "$CHECKOUT/VERSION")"
@@ -359,6 +372,34 @@ case_first() {
     echo "real-install: all from registered git-vendored $FIRST_RELEASE ended at $newest"
 }
 
+case_unreadable() {
+    local released sha have log="$SCRATCH_LOG"
+    released="$(newest_release)"
+    [ -n "$released" ] || fail "cannot read the releases of $GV_URL"
+    bootstrap_release "$released"
+    install_git_deps
+    python3 .vendored/install "$VENDOR_SPEC" --version "$INSTALL_VERSION"
+    check_installed "$INSTALL_VERSION"
+    mkdir -p .vendored/configs .vendored/manifests
+    echo '{}' > ".vendored/configs/$UNREADABLE_NAME.json"
+    printf '{"repo": "%s", "install_branch": "chore/install-%s", "protected": [".vendored/pkg/%s/**"]}\n' \
+        "$UNREADABLE_URL" "$UNREADABLE_NAME" "$UNREADABLE_NAME" \
+        > ".vendored/manifests/$UNREADABLE_NAME.registry"
+    commit "install $VENDOR_NAME $INSTALL_VERSION, register $UNREADABLE_NAME"
+    sha="$(git -C "$CHECKOUT" rev-parse HEAD)"
+    if GIT_DEPS_OVERRIDES="$GV_URL=$sha" run_logged "$log" python3 .vendored/install all; then
+        fail "all with the unreadable $UNREADABLE_NAME exited 0"
+    fi
+    expect_in "$log" "::error::$UNREADABLE_NAME could not be read"
+    expect_in "$log" "$UNREADABLE_NAME: a \"not found\" answer usually means a private repository"
+    expect_gv "$sha" "$sha" "$log"
+    have="$(cat ".vendored/manifests/$VENDOR_NAME.version" 2>/dev/null || true)"
+    [ -n "$have" ] && [ "$have" != "$INSTALL_VERSION" ] \
+        || fail "$VENDOR_NAME was not updated past $INSTALL_VERSION (it is at '$have')"
+    check_installed "$have"
+    echo "real-install: all went past the unreadable $UNREADABLE_NAME: $VENDOR_NAME $have and git-vendored $sha installed, the run failed naming it"
+}
+
 # run_case <case> <label> [token]: one case in a fresh scratch repository.
 run_case() {
     local name="$1" label="$2" token="${3:-}" scratch status
@@ -384,10 +425,10 @@ run_case() {
     echo "real-install: $label run, case $name, passed"
 }
 
-# run_once <label> [token]: the five cases.
+# run_once <label> [token]: the six cases.
 run_once() {
     local name
-    for name in absent present override upgrade first; do
+    for name in absent present override upgrade first unreadable; do
         run_case "$name" "$@"
     done
     echo "real-install: $1 run passed"
