@@ -1,5 +1,11 @@
 # Changelog
 
+## [0.3.2] - 2026-11-29
+
+### Changed
+- gv-e1e6: owner's tools merge on green; manual remove-vendored job; update-vendored started, not scheduled (#181)
+- chore: install git-dev v0.2.0, git-vendored v0.3.1 (#180)
+
 ## [0.3.1] - 2026-11-29
 
 ### Changed
