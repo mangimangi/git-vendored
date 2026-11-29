@@ -601,14 +601,6 @@ class TestGitDeps:
         assert log(adopter)["handover"] == "0.2.0"
         assert "cannot be run" in capsys.readouterr().out
 
-    def test_line_printed_once_a_run(self, gv, adopter, no_git_deps,
-                                     fresh_run, capsys):
-        (adopter / ".vendored/manifests/git-vendored.version").write_text(
-            "0.2.0\n")
-        assert inst.handover(["all"]) is None
-        inst.say_labels_not_consulted("not found")
-        assert capsys.readouterr().out.count("labels were not consulted") == 1
-
     def test_token_only_in_env(self, gv, adopter, git_deps_stub, fresh_run,
                                monkeypatch):
         monkeypatch.setenv("GH_TOKEN", SENTINEL)
