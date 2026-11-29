@@ -1,0 +1,10 @@
+{
+  "jobs": {
+    "upgrade-check": {
+      "name": "Upgrade Check",
+      "on": ["open"],
+      "branches": ["**"],
+      "steps": [".vendored/pkg/git-dev/upgrade-check"]
+    }
+  }
+}

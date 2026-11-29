@@ -1,0 +1,937 @@
+#!/usr/bin/env python3
+"""upgrade-check: upgrade a scratch repository from each baseline to the
+releases of the git- tools, then to the commit under test, and prove each
+upgrade.
+
+Shipped by git-dev as the vendor git-dev (installed at
+.vendored/pkg/git-dev/upgrade-check, beside baselines.json and jobs.json).
+Standard library and the git command line only. Each tool is used only
+through its documented command line and files, as a repository would.
+
+Run from the root of a repository's checkout (the caller). The check works
+in scratch git repositories it creates in a temporary directory outside the
+caller and removes afterwards; it never changes the caller, pushes nothing
+and opens no pull request.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import urllib.parse
+from pathlib import Path
+
+# Kept equal to git-dev's VERSION (a test compares them).
+VERSION = "0.1.0"
+
+TOOLS = ("git-vendored", "git-semver", "git-cicd", "git-deps")
+REQUIRED_TOOLS = ("git-vendored", "git-semver", "git-cicd")
+BASELINES_ENV = "UPGRADE_CHECK_BASELINES"
+
+STEP_START = "start"
+STEP_RELEASES = "to the releases"
+STEP_COMMIT = "to the commit under test"
+
+# The first git-vendored whose installed installer hands an update over to
+# the target git-vendored (git-vendored README, "How Updates Work").
+HANDOVER_FROM = (0, 1, 0)
+
+# No token value is ever printed: each is removed from all output. The
+# declarable secrets never reach a command in a scratch repository (nothing
+# there pushes or opens a pull request); the workflow's own token
+# (GITHUB_TOKEN, GH_TOKEN), which every git-cicd job gets, is passed on,
+# because a git-vendored older than READS_WITH_GIT reads every vendor, public
+# or not, through `gh api`, as its update job did with that token.
+TOKEN_NAMES = ("CICD_WRITE_TOKEN", "CICD_READ_TOKEN", "VENDOR_PAT", "GH_TOKEN",
+               "GITHUB_TOKEN")
+PASSED_TOKENS = ("GH_TOKEN", "GITHUB_TOKEN")
+READS_WITH_GIT = (0, 0, 32)
+# Variables of the caller's run that would change what a tool in the scratch
+# repository does (git-cicd's facts, GitHub's, git-vendored's inputs, an
+# override, git's own repository variables, coverage of a caller's tests).
+DROPPED_PREFIXES = ("CICD_", "GITHUB_", "VENDORED_", "VENDOR_", "COVERAGE_")
+DROPPED_NAMES = ("GIT_DEPS_OVERRIDES", "GIT_DIR", "GIT_WORK_TREE",
+                 "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_COMMON_DIR",
+                 "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_NAMESPACE",
+                 "GIT_PREFIX", "GIT_CEILING_DIRECTORIES")
+
+# One command may run this long (seconds) before it counts as failed.
+TIMEOUT = 900
+
+CRON = "0 9 * * 1"
+JOB_SCRIPT = "ci/upgrade-check-job.sh"
+GIT_CICD_JOBS = {
+    "upgrade-check-open": {"on": ["open"], "branches": ["**"],
+                           "steps": [JOB_SCRIPT]},
+    "upgrade-check-merge": {"on": ["merge"], "branches": ["main"],
+                            "steps": [JOB_SCRIPT]},
+    "upgrade-check-cron": {"on": ["cron"], "cron": CRON, "branches": ["main"],
+                           "steps": [JOB_SCRIPT]},
+}
+MULTI_VENDOR_BRANCH = "chore/install-vendors"
+PR_BRANCH = "chore/upgrade-check"
+
+KNOWN_PATHS_NOTE = (
+    "note: git-vendored {version} is older than 0.1.0, so its installed "
+    "installer decides what latest git-vendored is: this step proves the path "
+    "consumers take to the releases, and step 3 the path from the releases to "
+    "the commit under test; a direct path from this baseline to an unreleased "
+    "git-vendored does not exist")
+
+DESCRIPTION = """\
+Upgrade a scratch repository from each baseline to the releases of the git-
+tools, then to the commit under test, and prove each upgrade.
+
+For each baseline in baselines.json (beside this script, or the file named by
+--baselines or $UPGRADE_CHECK_BASELINES), in a fresh scratch repository:
+
+  1. start: bootstrap git-vendored at the baseline version, install the
+     other tools at theirs, write a git-cicd and a git-semver config; commit
+  2. to the releases: .vendored/install all, as the update job runs it; commit
+  3. to the commit under test: when the caller (the current directory) is a
+     checkout of one of the tools, install that tool at the commit under test
+     ($CICD_HEAD, else HEAD) with GIT_DEPS_OVERRIDES; commit. Skipped, and
+     said so, when the caller is not one of the tools.
+
+After steps 2 and 3 it proves: every tool at the expected version,
+.vendored/check on each install commit, git-cicd generate (no change) and
+verify, git-cicd decide for each trigger, git-semver version and check-bump,
+a second .vendored/install all changing nothing, and a clean git status.
+
+Exit codes: 0 every baseline passed; 1 a baseline failed or could not be
+checked (every baseline still runs); 2 a usage or baselines-file error.
+"""
+
+
+class UsageError(Exception):
+    """A wrong command line or baselines file (exit 2)."""
+
+
+class StepFailed(Exception):
+    """A step of one baseline failed, or could not be checked."""
+
+    def __init__(self, step, tool, message, command=None, output="",
+                 unchecked=False):
+        super().__init__(message)
+        self.step = step
+        self.tool = tool
+        self.message = message
+        self.command = command
+        self.output = output
+        self.unchecked = unchecked
+
+
+# ── Output ──────────────────────────────────────────────────────────────────
+
+def secrets_of(environ):
+    """The token values in environ, longest first, to remove from output."""
+    values = {environ[name] for name in TOKEN_NAMES if environ.get(name)}
+    return sorted(values, key=len, reverse=True)
+
+
+class Printer:
+    """Prints lines with every token value replaced by ***."""
+
+    def __init__(self, secrets, stream=None):
+        self.secrets = secrets
+        self.stream = stream or sys.stdout
+
+    def redact(self, text):
+        for value in self.secrets:
+            text = text.replace(value, "***")
+        return text
+
+    def line(self, text=""):
+        print(self.redact(text), file=self.stream, flush=True)
+
+
+# ── Baselines ───────────────────────────────────────────────────────────────
+
+VERSION_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)$")
+
+
+def parse_version(text):
+    """(X, Y, Z) of 'X.Y.Z' or 'vX.Y.Z', else None."""
+    match = VERSION_RE.match(text.strip()) if isinstance(text, str) else None
+    return tuple(int(part) for part in match.groups()) if match else None
+
+
+def format_version(version):
+    return ".".join(str(part) for part in version)
+
+
+def default_baselines_path():
+    return Path(os.path.realpath(__file__)).parent / "baselines.json"
+
+
+def load_baselines(path):
+    """Read a baselines file: ({tool: source}, {baseline: {tool: version}}).
+
+    A version is 'latest' (the newest release, resolved at run time) or
+    X.Y.Z. Every baseline names git-vendored, git-semver and git-cicd, and
+    may name git-deps; every tool it names has a source.
+    """
+    try:
+        data = json.loads(Path(path).read_text())
+    except OSError as exc:
+        raise UsageError(f"cannot read baselines file {path}: {exc.strerror}")
+    except ValueError as exc:
+        raise UsageError(f"baselines file {path} is not valid JSON: {exc}")
+    if not isinstance(data, dict) or not isinstance(data.get("tools"), dict) \
+            or not isinstance(data.get("baselines"), dict):
+        raise UsageError(f"baselines file {path}: expected an object with "
+                         "'tools' and 'baselines' objects")
+    errors = []
+    sources = {}
+    for tool, entry in data["tools"].items():
+        if tool not in TOOLS:
+            errors.append(f"tools: unknown tool {tool!r} "
+                          f"(known: {', '.join(TOOLS)})")
+        elif not isinstance(entry, dict) or not isinstance(
+                entry.get("source"), str) or not entry["source"].strip():
+            errors.append(f"tools: {tool}: expected {{\"source\": <git URL>}}")
+        else:
+            sources[tool] = entry["source"].strip()
+    baselines = {}
+    if not data["baselines"]:
+        errors.append("baselines: no baseline")
+    for name, versions in data["baselines"].items():
+        if not isinstance(versions, dict):
+            errors.append(f"baselines: {name}: expected an object of versions")
+            continue
+        for tool in REQUIRED_TOOLS:
+            if tool not in versions:
+                errors.append(f"baselines: {name}: no version for {tool}")
+        for tool, version in versions.items():
+            if tool not in TOOLS:
+                errors.append(f"baselines: {name}: unknown tool {tool!r}")
+            elif tool not in sources:
+                errors.append(f"baselines: {name}: {tool} has no source "
+                              "under tools")
+            elif version != "latest" and parse_version(version) is None:
+                errors.append(f"baselines: {name}: {tool}: version "
+                              f"{version!r} is neither latest nor X.Y.Z")
+        baselines[name] = dict(versions)
+    if errors:
+        raise UsageError(f"baselines file {path}:\n  " + "\n  ".join(errors))
+    return sources, baselines
+
+
+def json_object(text):
+    """text parsed as a JSON object, or {} when it is absent, not JSON or
+    not an object (a tool's file the check reads or extends)."""
+    try:
+        value = json.loads(text) if text else {}
+    except ValueError:
+        value = {}
+    return value if isinstance(value, dict) else {}
+
+
+# ── Sources and the caller ──────────────────────────────────────────────────
+
+def normalize_url(url):
+    """A git URL reduced to host/path, for comparing two URLs of one
+    repository: no scheme, no credentials, no port, no trailing / or .git.
+    A local path or file:// URL is its real absolute path."""
+    def bare(path):
+        path = path.rstrip("/")
+        return path[:-len(".git")] if path.endswith(".git") else path
+
+    url = url.strip()
+    if "://" in url:
+        parts = urllib.parse.urlsplit(url)
+        if parts.scheme == "file":
+            return os.path.realpath(bare(urllib.parse.unquote(parts.path)))
+        host = (parts.hostname or "").lower()
+        path = parts.path
+    else:
+        scp = re.match(r"^(?:[^@/]+@)?([^:/]+):(.*)$", url)
+        if scp and not os.path.exists(url):
+            host, path = scp.group(1).lower(), scp.group(2)
+        else:
+            return os.path.realpath(bare(url))
+    return f"{host}/{bare(path.strip('/')).strip('/')}"
+
+
+def display_url(url):
+    """A URL as it may be printed: without the credentials it may carry."""
+    if "://" in url:
+        parts = urllib.parse.urlsplit(url)
+        if parts.username is not None or parts.password is not None:
+            netloc = parts.hostname or ""
+            if parts.port:
+                netloc += f":{parts.port}"
+            return urllib.parse.urlunsplit(parts._replace(netloc=netloc))
+    return url
+
+
+def install_target(source):
+    """What .vendored/install is given for a source: owner/repo for a
+    github.com https URL (every git-vendored version takes the shorthand;
+    the oldest take nothing else), else the URL as given."""
+    parts = urllib.parse.urlsplit(source)
+    if parts.scheme == "https" and parts.hostname == "github.com" \
+            and not parts.username:
+        segments = parts.path.strip("/").split("/")
+        if len(segments) == 2 and all(segments):
+            owner, name = segments
+            return f"{owner}/{name[:-4] if name.endswith('.git') else name}"
+    return source
+
+
+def registry_url(repo):
+    """The URL git-vendored asks git-deps about for a registry repo:
+    owner/repo means https://github.com/owner/repo.git."""
+    if "://" not in repo and re.match(r"^[^/:@\s]+/[^/:@\s]+$", repo) \
+            and not os.path.exists(repo):
+        return f"https://github.com/{repo}.git"
+    return repo
+
+
+def run_git(args, cwd, env=None):
+    """git with captured output: (returncode, stdout+stderr)."""
+    try:
+        result = subprocess.run(["git", *args], cwd=cwd, env=env,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.STDOUT, text=True,
+                                timeout=TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        return 124, f"timed out after {exc.timeout} seconds"
+    return result.returncode, result.stdout
+
+
+def caller_tool(caller, sources, env):
+    """The tool the caller is a checkout of (its origin remote's URL is the
+    tool's source), or None."""
+    code, out = run_git(["remote", "get-url", "origin"], caller, env)
+    if code != 0 or not out.strip():
+        return None, None
+    origin = normalize_url(out.strip().splitlines()[0])
+    for tool in TOOLS:
+        if tool in sources and normalize_url(sources[tool]) == origin:
+            return tool, display_url(out.strip().splitlines()[0])
+    return None, display_url(out.strip().splitlines()[0])
+
+
+def commit_under_test(caller, environ, env):
+    """The full sha of $CICD_HEAD when set, else of the caller's HEAD."""
+    head = environ.get("CICD_HEAD") or "HEAD"
+    code, out = run_git(["rev-parse", "--verify", "--quiet",
+                         f"{head}^{{commit}}"], caller, env)
+    sha = out.strip()
+    if code == 0 and re.fullmatch(r"[0-9a-f]{40}", sha):
+        return sha
+    if re.fullmatch(r"[0-9a-f]{40}", head):
+        return head
+    raise UsageError(f"cannot resolve the commit under test {head!r} in "
+                     f"{caller}")
+
+
+def scratch_env(environ, home):
+    """The environment every command in a scratch repository runs with."""
+    env = {name: value for name, value in environ.items()
+           if name not in TOKEN_NAMES and name not in DROPPED_NAMES
+           and not name.startswith(DROPPED_PREFIXES)}
+    env.update({name: environ[name] for name in PASSED_TOKENS
+                if environ.get(name)})
+    env.update(
+        GIT_TERMINAL_PROMPT="0",
+        GIT_AUTHOR_NAME="upgrade-check", GIT_AUTHOR_EMAIL="upgrade-check@invalid",
+        GIT_COMMITTER_NAME="upgrade-check",
+        GIT_COMMITTER_EMAIL="upgrade-check@invalid",
+        PYTHONDONTWRITEBYTECODE="1",
+        UPGRADE_CHECK_SCRATCH=str(home),
+    )
+    return env
+
+
+class Tags:
+    """Each tool's version tags, read once per run with git ls-remote."""
+
+    def __init__(self, sources, env, cwd):
+        self.sources = sources
+        self.env = env
+        self.cwd = cwd
+        self.cache = {}
+
+    def of(self, tool, step):
+        """{(X, Y, Z): tag name}; StepFailed (could not be checked) when the
+        source cannot be read."""
+        if tool not in self.cache:
+            source = self.sources[tool]
+            command = ["git", "ls-remote", "--tags", source]
+            code, out = run_git(command[1:], self.cwd, self.env)
+            if code != 0:
+                raise StepFailed(step, tool, f"{source} could not be read",
+                                 command, out, unchecked=True)
+            tags = {}
+            for line in out.splitlines():
+                ref = line.split("\t")[-1]
+                if not ref.startswith("refs/tags/") or ref.endswith("^{}"):
+                    continue
+                name = ref[len("refs/tags/"):]
+                version = parse_version(name)
+                if version and (version not in tags or name.startswith("v")):
+                    tags[version] = name
+            self.cache[tool] = tags
+        return self.cache[tool]
+
+    def newest(self, tool, step):
+        tags = self.of(tool, step)
+        if not tags:
+            raise StepFailed(step, tool, f"{self.sources[tool]} has no "
+                             "version tag", ["git", "ls-remote", "--tags",
+                                             self.sources[tool]])
+        return max(tags)
+
+    def resolve(self, tool, request, step):
+        """The version and tag a baseline's request names."""
+        if request == "latest":
+            version = self.newest(tool, step)
+        else:
+            version = parse_version(request)
+            if version not in self.of(tool, step):
+                raise StepFailed(step, tool, f"{tool} {request} has no tag in "
+                                 f"{self.sources[tool]}",
+                                 ["git", "ls-remote", "--tags",
+                                  self.sources[tool]])
+        return version, self.of(tool, step)[version]
+
+
+# ── One baseline ────────────────────────────────────────────────────────────
+
+class Baseline:
+    """One baseline's run in its own scratch repository."""
+
+    def __init__(self, name, requests, ctx):
+        self.name = name
+        self.requests = requests
+        self.ctx = ctx
+        self.out = ctx.out
+        self.home = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=ctx.scratch))
+        self.repo = self.home / "repo"
+        self.env = scratch_env(ctx.environ, self.home)
+        self.step = STEP_START
+
+    # helpers
+
+    def say(self, text):
+        self.out.line(f"[{self.name}] {self.step}: {text}")
+
+    def run(self, tool, command, what=None, env=None, cwd=None, check=True):
+        """Run command (a list) in the scratch repository; on a non-zero exit
+        raise StepFailed naming the step, the tool and the command."""
+        full = dict(self.env)
+        full.update(env or {})
+        try:
+            result = subprocess.run(command, cwd=cwd or self.repo, env=full,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, text=True,
+                                    timeout=TIMEOUT)
+            code, output = result.returncode, result.stdout
+        except subprocess.TimeoutExpired as exc:
+            code = 124
+            output = (exc.stdout or "") if isinstance(exc.stdout, str) else ""
+            output += f"\n(timed out after {exc.timeout} seconds)"
+        except OSError as exc:
+            code, output = 127, str(exc)
+        if check and code != 0:
+            raise StepFailed(self.step, tool, what or f"exited {code}",
+                             command, output)
+        return code, output
+
+    def git(self, *args):
+        return self.run("git", ["git", *args], what="git failed")[1]
+
+    def python(self, script):
+        return [sys.executable, script]
+
+    def tool_path(self, tool):
+        return {
+            "git-cicd": ".vendored/pkg/git-cicd/git-cicd",
+            "git-semver": ".vendored/pkg/git-semver/git-semver",
+            "git-deps": ".vendored/pkg/git-deps/git-deps",
+        }[tool]
+
+    def installed(self, tool):
+        return (self.repo / ".vendored/manifests" / f"{tool}.version").is_file()
+
+    def manifest(self, tool, kind):
+        path = self.repo / ".vendored/manifests" / f"{tool}.{kind}"
+        return path.read_text().strip() if path.is_file() else None
+
+    def status(self):
+        return self.git("status", "--porcelain", "--untracked-files=all")
+
+    def commit(self, message):
+        """Commit everything; the new commit's sha, or None when nothing
+        changed."""
+        if not self.status().strip():
+            return None
+        self.git("add", "-A")
+        self.git("commit", "--quiet", "--no-verify", "-m", message)
+        return self.git("rev-parse", "HEAD").strip()
+
+    def install(self, args, what, env=None):
+        command = self.python(".vendored/install") + list(args)
+        return self.run("git-vendored", command, what=what, env=env)[1]
+
+    def installed_version(self, tool):
+        text = self.manifest(tool, "version")
+        return parse_version(text) if text else None
+
+    # the steps
+
+    def check(self):
+        """Run the steps; raise StepFailed at the first failure."""
+        self.start()
+        self.step = STEP_RELEASES
+        commits = self.to_releases()
+        self.prove(commits)
+        self.step = STEP_COMMIT
+        if self.ctx.tool is None:
+            self.say(f"skipped: the caller ({self.ctx.caller_desc}) is not "
+                     "a checkout of one of the tools")
+            return
+        commits, overrides = self.to_commit_under_test()
+        self.prove(commits, overrides)
+
+    def start(self):
+        tags = self.ctx.tags
+        versions = {tool: tags.resolve(tool, request, self.step)
+                    for tool, request in self.requests.items()}
+        self.baseline_vendored = versions["git-vendored"][0]
+        if self.baseline_vendored < READS_WITH_GIT and not (
+                any(self.ctx.environ.get(name) for name in PASSED_TOKENS)
+                and shutil.which("gh", path=self.env.get("PATH"))):
+            raise StepFailed(
+                self.step, "git-vendored", f"git-vendored "
+                f"{format_version(self.baseline_vendored)} reads every vendor "
+                "through gh api, which needs gh on PATH and GH_TOKEN or "
+                "GITHUB_TOKEN set (a git-cicd job is given GITHUB_TOKEN)",
+                unchecked=True)
+        described = ", ".join(f"{tool} {format_version(versions[tool][0])}"
+                              for tool in TOOLS if tool in versions)
+        self.say(f"install {described}")
+        self.repo.mkdir()
+        self.git("init", "--quiet", "--initial-branch=main")
+        self.git("config", "commit.gpgsign", "false")
+        self.git("commit", "--quiet", "--allow-empty", "-m", "upgrade-check: empty")
+
+        version, tag = versions["git-vendored"]
+        source = self.ctx.sources["git-vendored"]
+        checkout = self.home / f"git-vendored-{tag}"
+        self.say(f"bootstrap git-vendored {format_version(version)} "
+                 f"(clone {tag}, run its install.sh with VENDOR_CHECKOUT)")
+        clone = ["git", "-c", "advice.detachedHead=false", "clone", "--quiet",
+                 "--depth", "1", "--branch", tag, source, str(checkout)]
+        code, output = self.run("git-vendored", clone, cwd=self.home,
+                                check=False)
+        if code != 0:
+            raise StepFailed(self.step, "git-vendored",
+                             f"{source} could not be read", clone, output,
+                             unchecked=True)
+        self.run("git-vendored",
+                 ["bash", str(checkout / "install.sh"), format_version(version)],
+                 what="the bootstrap failed",
+                 env={"VENDOR_CHECKOUT": str(checkout)})
+        shutil.rmtree(checkout, ignore_errors=True)
+
+        for tool in ("git-semver", "git-cicd", "git-deps"):
+            if tool not in versions:
+                continue
+            version = format_version(versions[tool][0])
+            self.say(f"install {tool} {version} with .vendored/install")
+            self.install([install_target(self.ctx.sources[tool]),
+                          "--version", version],
+                         what=f"installing {tool} {version} failed")
+        self.write_configs()
+        self.commit(f"upgrade-check: baseline {self.name}")
+
+    def write_configs(self):
+        """A git-cicd config with a job of each trigger kind (as many kinds as
+        the installed git-cicd takes) and a git-semver config with bump_on
+        pull_request, where those tools are installed."""
+        cicd = self.repo / ".vendored/configs/git-cicd.json"
+        if self.installed("git-cicd"):
+            script = self.repo / JOB_SCRIPT
+            script.parent.mkdir(parents=True, exist_ok=True)
+            script.write_text("#!/bin/sh\n# a job of upgrade-check's scratch "
+                              "git-cicd config\nexit 0\n")
+            script.chmod(0o755)
+            original = cicd.read_text() if cicd.is_file() else None
+            base = json_object(original)
+            kinds = list(GIT_CICD_JOBS)
+            while kinds:
+                config = dict(base)
+                config["jobs"] = {name: GIT_CICD_JOBS[name] for name in kinds}
+                cicd.write_text(json.dumps(config, indent=2) + "\n")
+                code, _ = self.run("git-cicd", self.python(
+                    self.tool_path("git-cicd")) + ["validate"], check=False)
+                if code == 0:
+                    break
+                kinds.pop()
+            if kinds:
+                triggers = ", ".join(GIT_CICD_JOBS[k]["on"][0] for k in kinds)
+                self.say(f"write a git-cicd config with a job on {triggers}, "
+                         "and generate its workflows")
+                self.run("git-cicd", self.python(self.tool_path("git-cicd"))
+                         + ["generate"], what="git-cicd generate failed")
+            else:
+                self.say("the installed git-cicd takes none of the scratch "
+                         "jobs; its own config is kept")
+                cicd.unlink() if original is None else cicd.write_text(original)
+        if self.installed("git-semver"):
+            path = self.repo / ".vendored/configs/git-semver.json"
+            config = json_object(path.read_text() if path.is_file() else None)
+            config.update(version_file="VERSION", files=["src/**"],
+                          bump_on="pull_request")
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(config, indent=2) + "\n")
+            (self.repo / "VERSION").write_text("0.1.0\n")
+            self.say("write a git-semver config with bump_on pull_request")
+
+    def to_releases(self):
+        """Step 2: .vendored/install all with no override, as the update job
+        runs it (without --pr). The commits it made."""
+        commits = []
+        self.say("run .vendored/install all (as the update job does, without "
+                 "--pr)")
+        base = self.git("rev-parse", "HEAD").strip()
+        self.install(["all"], what=".vendored/install all failed")
+        commits.append((base, self.commit("upgrade-check: install all")))
+        if self.baseline_vendored < HANDOVER_FROM:
+            self.say(KNOWN_PATHS_NOTE.format(
+                version=format_version(self.baseline_vendored)))
+            newest = self.expected("git-vendored")
+            if self.installed_version("git-vendored") != newest:
+                self.say("install git-vendored once more by name, as a "
+                         "repository on a version without the handover does")
+                base = self.git("rev-parse", "HEAD").strip()
+                self.install([install_target(self.ctx.sources["git-vendored"])],
+                             what="installing git-vendored by name failed")
+                commits.append((base, self.commit(
+                    "upgrade-check: install git-vendored")))
+        return [(base, sha) for base, sha in commits if sha]
+
+    def to_commit_under_test(self):
+        """Step 3: the caller's tool at the commit under test, installed
+        through GIT_DEPS_OVERRIDES. (commits, override environment)."""
+        tool, sha = self.ctx.tool, self.ctx.sha
+        source = self.ctx.sources[tool]
+        commits = []
+        self.say(f"the caller is {tool}: install it at the commit under test "
+                 f"{sha}")
+        if not self.installed("git-deps"):
+            self.say("install git-deps (the overrides are read through it)")
+            base = self.git("rev-parse", "HEAD").strip()
+            self.install([install_target(self.ctx.sources["git-deps"])],
+                         what="installing git-deps failed")
+            commits.append((base, self.commit("upgrade-check: install git-deps")))
+        probe = self.home / "commit-under-test"
+        self.run("git", ["git", "init", "--quiet", str(probe)], cwd=self.home)
+        fetch = ["git", "fetch", "--quiet", "--depth", "1", source, sha]
+        code, output = self.run(tool, fetch, cwd=probe, check=False)
+        shutil.rmtree(probe, ignore_errors=True)
+        if code != 0:
+            raise StepFailed(self.step, tool, f"the commit under test {sha} "
+                             f"could not be fetched from {source} (it must be "
+                             "reachable from the source)", fetch, output,
+                             unchecked=True)
+        keys = {source, registry_url(source)}
+        repo = self.registry_repo(tool)
+        if repo:
+            keys.add(registry_url(repo))
+        for key in list(keys):
+            keys.add(key[:-4] if key.endswith(".git") else key + ".git")
+        overrides = {"GIT_DEPS_OVERRIDES": ",".join(
+            f"{key}={sha}" for key in sorted(keys))}
+        self.say(f"run .vendored/install all with GIT_DEPS_OVERRIDES naming "
+                 f"{tool} at {sha}")
+        base = self.git("rev-parse", "HEAD").strip()
+        output = self.install(["all"], what=".vendored/install all with the "
+                              "override failed", env=overrides)
+        if f"{tool}: installing override" not in output:
+            raise StepFailed(self.step, "git-vendored",
+                             f"git-vendored printed no override line for {tool} "
+                             f"('{tool}: installing override ...')",
+                             self.python(".vendored/install") + ["all"], output)
+        commits.append((base, self.commit("upgrade-check: install all at the "
+                                          "commit under test")))
+        return [(b, s) for b, s in commits if s], overrides
+
+    def registry_repo(self, tool):
+        repo = json_object(self.manifest(tool, "registry")).get("repo")
+        return repo if isinstance(repo, str) and repo else None
+
+    # the proofs
+
+    def expected(self, tool):
+        """The release a repository's update installs: what git-deps resolves
+        as latest when it is installed in the scratch repository (it rules
+        out labelled versions), else the newest version tag."""
+        gd = self.repo / self.tool_path("git-deps")
+        if gd.is_file():
+            command = self.python(self.tool_path("git-deps")) + [
+                "resolve", "--source", f"git:{self.ctx.sources[tool]}",
+                "--json"]
+            code, output = self.run("git-deps", command, check=False)
+            try:
+                answer = json.loads(output[output.index("{"):])
+            except ValueError:
+                answer = {}
+            version = parse_version(answer.get("version") or "")
+            if answer.get("status") == "ok" and version:
+                return version
+            raise StepFailed(self.step, "git-deps",
+                             f"git-deps could not resolve the latest {tool}",
+                             command, output,
+                             unchecked=answer.get("status") == "unknown")
+        return self.ctx.tags.newest(tool, self.step)
+
+    def prove(self, commits, overrides=None):
+        overrides = overrides or {}
+        self.prove_versions(overrides)
+        self.prove_vendor_check(commits)
+        self.prove_git_cicd(commits)
+        self.prove_git_semver(commits)
+        self.say("run .vendored/install all again: it changes nothing")
+        self.install(["all"], what="a second .vendored/install all failed",
+                     env=overrides)
+        if self.status().strip():
+            raise StepFailed(self.step, "git-vendored",
+                             "a second .vendored/install all changed the "
+                             "repository", self.python(".vendored/install")
+                             + ["all"], self.status())
+        self.say("git status is clean")
+
+    def prove_versions(self, overrides):
+        expected = []
+        for tool in TOOLS:
+            if not self.installed(tool):
+                continue
+            if overrides and tool == self.ctx.tool:
+                commit = self.manifest(tool, "commit")
+                expected.append(f"{tool} at {self.ctx.sha}")
+                if commit != self.ctx.sha:
+                    raise StepFailed(
+                        self.step, tool, f"{tool}'s manifest holds commit "
+                        f"{commit}, not the commit under test {self.ctx.sha}",
+                        ["cat", f".vendored/manifests/{tool}.commit"],
+                        commit or "(no .commit file)")
+                continue
+            want = self.expected(tool)
+            have = self.installed_version(tool)
+            expected.append(f"{tool} {format_version(want)}")
+            if have != want:
+                raise StepFailed(
+                    self.step, tool, f"{tool} is at "
+                    f"{self.manifest(tool, 'version')}, not the expected "
+                    f"{format_version(want)}",
+                    ["cat", f".vendored/manifests/{tool}.version"],
+                    self.manifest(tool, "version") or "")
+        self.say("every tool is at the expected version: " + ", ".join(expected))
+
+    def install_branch(self, base, sha):
+        """The branch .vendored/install --pr would have pushed the commit on:
+        <install_branch>-v<version> for one vendor, else the multi-vendor
+        branch."""
+        changed = self.git("diff", "--name-only", base, sha).split()
+        vendors = sorted({Path(path).stem for path in changed
+                          if path.startswith(".vendored/manifests/")
+                          and path.endswith(".version")})
+        if len(vendors) != 1:
+            return MULTI_VENDOR_BRANCH
+        vendor = vendors[0]
+        prefix = json_object(self.file_at(
+            sha, f".vendored/manifests/{vendor}.registry")).get("install_branch")
+        prefix = prefix if isinstance(prefix, str) and prefix else \
+            f"chore/install-{vendor}"
+        version = self.file_at(sha, f".vendored/manifests/{vendor}.version")
+        return f"{prefix}-v{version}"
+
+    def file_at(self, sha, path):
+        """A file's text at a commit, stripped; None when it has none."""
+        code, output = self.run("git", ["git", "show", f"{sha}:{path}"],
+                                check=False)
+        return output.strip() if code == 0 else None
+
+    def prove_vendor_check(self, commits):
+        if not commits:
+            self.say(".vendored/check: no install commit to check (nothing "
+                     "changed)")
+            return
+        try:
+            for base, sha in commits:
+                branch = self.install_branch(base, sha)
+                self.say(f".vendored/check on {sha[:12]} as a pull request "
+                         f"from {branch}")
+                self.git("checkout", "--quiet", "--detach", sha)
+                self.run("git-vendored", self.python(".vendored/check")
+                         + ["--base", base], what=".vendored/check failed",
+                         env={"CICD_SOURCE_BRANCH": branch})
+        finally:
+            self.git("checkout", "--quiet", "main")
+
+    def prove_git_cicd(self, commits):
+        cicd = self.python(self.tool_path("git-cicd"))
+        self.say("git-cicd generate leaves the tree unchanged, and verify "
+                 "passes")
+        self.run("git-cicd", cicd + ["generate"], what="git-cicd generate failed")
+        changed = self.status()
+        if changed.strip():
+            raise StepFailed(self.step, "git-cicd",
+                             "git-cicd generate changed the tree: the installed "
+                             "workflows do not match the config",
+                             cicd + ["generate"], changed)
+        self.run("git-cicd", cicd + ["verify"], what="git-cicd verify failed")
+        head = self.git("rev-parse", "HEAD").strip()
+        base = commits[0][0] if commits else head
+        branch = self.install_branch(*commits[-1]) if commits else PR_BRANCH
+        for trigger, args in (
+                ("open", ["--target", "main", "--source", branch,
+                          "--base", base, "--head", head]),
+                ("merge", ["--target", "main", "--source", "main",
+                           "--base", base, "--head", head]),
+                ("cron", ["--cron", CRON])):
+            self.say(f"git-cicd decide --trigger {trigger}")
+            self.run("git-cicd", cicd + ["decide", "--trigger", trigger] + args,
+                     what=f"git-cicd decide --trigger {trigger} failed")
+
+    def prove_git_semver(self, commits):
+        semver = self.python(self.tool_path("git-semver"))
+        head = self.git("rev-parse", "HEAD").strip()
+        base = commits[0][0] if commits else head
+        branch = self.install_branch(*commits[-1]) if commits else PR_BRANCH
+        self.say("git-semver version and git-semver check-bump")
+        self.run("git-semver", semver + ["version"],
+                 what="git-semver version failed")
+        self.run("git-semver", semver + [
+            "check-bump", "--no-fix", "--base", base, "--head", head,
+            "--source-branch", branch, "--target-branch", "main"],
+            what="git-semver check-bump failed")
+
+
+# ── The run ─────────────────────────────────────────────────────────────────
+
+class Context:
+    """What every baseline of one run shares."""
+
+    def __init__(self, sources, environ, out, scratch, caller):
+        self.sources = sources
+        self.environ = environ
+        self.out = out
+        self.scratch = scratch
+        self.caller = caller
+        self.tool = None
+        self.sha = None
+        self.caller_desc = str(caller)
+        self.tags = Tags(sources, scratch_env(environ, scratch), scratch)
+
+
+def report_failure(out, name, failure):
+    kind = "COULD NOT BE CHECKED" if failure.unchecked else "FAILED"
+    out.line(f"{kind}: baseline {name}, step \"{failure.step}\", tool "
+             f"{failure.tool}: {failure.message}")
+    if failure.command:
+        out.line("  command: " + " ".join(str(part) for part in failure.command))
+    if failure.output.strip():
+        out.line("  output:")
+        for line in failure.output.rstrip().splitlines():
+            out.line(f"    | {line}")
+
+
+def build_parser():
+    parser = argparse.ArgumentParser(
+        prog="upgrade-check",
+        description=DESCRIPTION,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("--version", action="version",
+                        version=f"upgrade-check {VERSION}")
+    parser.add_argument("--baseline", metavar="NAME",
+                        help="check only this baseline")
+    parser.add_argument("--baselines", metavar="FILE",
+                        help="the baselines file to use instead of the "
+                        f"shipped one (also ${BASELINES_ENV}; this option "
+                        "wins)")
+    return parser
+
+
+def main(argv=None, environ=None):
+    environ = dict(os.environ if environ is None else environ)
+    args = build_parser().parse_args(argv)
+    out = Printer(secrets_of(environ))
+    try:
+        return run(args, environ, out)
+    except UsageError as exc:
+        out.line(f"upgrade-check: {exc}")
+        return 2
+
+
+def run(args, environ, out):
+    path = args.baselines or environ.get(BASELINES_ENV) or \
+        str(default_baselines_path())
+    sources, baselines = load_baselines(path)
+    if args.baseline is not None:
+        if args.baseline not in baselines:
+            raise UsageError(f"unknown baseline {args.baseline!r} (known: "
+                             f"{', '.join(baselines)})")
+        baselines = {args.baseline: baselines[args.baseline]}
+    caller = Path.cwd()
+    scratch_parent = Path(os.path.realpath(tempfile.gettempdir()))
+    if scratch_parent == caller.resolve() or caller.resolve() in scratch_parent.parents:
+        raise UsageError(f"the temporary directory {scratch_parent} is inside "
+                         f"the caller {caller}; set TMPDIR to a directory "
+                         "outside it")
+    scratch = Path(tempfile.mkdtemp(prefix="upgrade-check-"))
+    try:
+        ctx = Context(sources, environ, out, scratch, caller)
+        git_env = scratch_env(environ, scratch)
+        tool, origin = caller_tool(caller, sources, git_env)
+        if tool:
+            ctx.tool = tool
+            ctx.sha = commit_under_test(caller, environ, git_env)
+            out.line(f"upgrade-check {VERSION}: the caller is {tool} "
+                     f"(origin {origin}); the commit under test is {ctx.sha}")
+        else:
+            ctx.caller_desc = f"origin {origin}" if origin else "no origin remote"
+            out.line(f"upgrade-check {VERSION}: the caller ({ctx.caller_desc}) "
+                     "is not one of the tools; step 3 is skipped")
+        out.line(f"baselines: {', '.join(baselines)} (from {path})")
+        results = {}
+        for name, requests in baselines.items():
+            baseline = Baseline(name, requests, ctx)
+            try:
+                baseline.check()
+                results[name] = None
+            except StepFailed as failure:
+                results[name] = failure
+                report_failure(out, name, failure)
+            finally:
+                shutil.rmtree(baseline.home, ignore_errors=True)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    out.line("")
+    for name, failure in results.items():
+        if failure is None:
+            out.line(f"baseline {name}: passed")
+        else:
+            kind = "could not be checked" if failure.unchecked else "failed"
+            out.line(f"baseline {name}: {kind} at step \"{failure.step}\", "
+                     f"tool {failure.tool}")
+    failed = [name for name, failure in results.items() if failure]
+    if failed:
+        out.line(f"upgrade-check: {len(failed)} of {len(results)} baselines "
+                 "did not pass")
+        return 1
+    out.line(f"upgrade-check: every baseline passed ({len(results)})")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
