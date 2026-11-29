@@ -96,7 +96,8 @@ that override to the checkout's HEAD need that commit on GitHub (a pull
 request's head is); run locally on an unpushed commit, they cannot fetch
 it. It runs once without a token and once with `GH_TOKEN` from
 `CICD_WRITE_TOKEN` when the secret is present (a fork's pull request has
-none: anonymous run only). It opens no pull request and pushes nothing (but to the remove case's scratch origin). A job gets only
+none: anonymous run only). It opens no pull request and pushes nothing
+(but to the remove case's scratch origin). A job gets only
 the secrets it declares (`secrets` in the config): `update-vendored` declares
 `CICD_WRITE_TOKEN` and `VENDOR_PAT`, `version-check` declares
 `CICD_WRITE_TOKEN` (so `check-bump` can push a missing bump), `real-install`
