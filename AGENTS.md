@@ -63,23 +63,34 @@ when set) and `validate` (manual only;
 `real-install` job (pull requests, same paths as `test`; `ci/real-install.sh`)
 is the only check that reaches the network: in a scratch repository under
 the CI checkout (with the checkout's `http.*.extraheader` copied in) it
-runs six cases, each in its own scratch. The first three bootstrap this
-commit's code with `install.sh`: git-deps absent (installs `mangimangi/git-semver` 0.1.2
-through git, updates it to 0.2.0, runs `.vendored/check` and expects the
-"labels were not consulted" line), git-deps 0.2.0 present (`git-vendored
---version 0.0.33`, labelled `defect`, is refused with nothing changed, and
-`latest` installs what `git-deps resolve` answers) and git-vendored overridden
-with `GIT_DEPS_OVERRIDES` to the head of its `main` (`--pr` refused, then the
-manifest records the sha). The other three start from a released, registered
-git-vendored and run `all`: `upgrade` from the newest release to this
-commit (overridden with `GIT_DEPS_OVERRIDES` to the checkout's HEAD; it must
-end at that sha, with this checkout's installer and the sha reported),
-`first` from 0.1.0 to the newest release (while that is 0.2.0, which cannot
-be reached from a registered 0.1.0, it asserts and prints that known result);
-and `unreadable` (the newest release with git-semver at an older version
-and one vendor whose URL cannot be read: `all` to this commit must update
-git-semver and git-vendored and exit non-zero naming the other);
-once without a token and once with `GH_TOKEN` from
+runs eight cases, each in its own scratch; none installs git-deps for this
+commit's code to use (labels and overrides are its own). Four bootstrap
+this commit's code with `install.sh`: `install` (installs
+`mangimangi/git-semver` 0.1.2 through git, updates it to 0.2.0, runs
+`.vendored/check`; nothing says labels were not consulted), `labelled`
+(`git-vendored --version 0.0.33`, labelled `defect`, is refused through the
+handover with nothing changed, and `latest` installs the version the script
+computes from the tags and `git-deps.labels.json` read through git, never
+0.0.32 or 0.0.33), `override` (git-vendored overridden with
+`GIT_DEPS_OVERRIDES` to the head of its `main`: `--pr` refused, then the
+manifest records the sha) and `remove` (git-semver installed, then removed
+with `.vendored/remove` on `chore/remove-git-semver`: `.vendored/check`
+passes as on that branch and fails as on another). The other four start
+from a released, registered git-vendored and run `all`: `legacy` from 0.2.3
+with git-deps 0.2.0 and git-semver installed, to this commit (overridden to
+the checkout's HEAD), then with the installed git-deps and one on `PATH`
+replaced by tripwires installs again and must never run them; `upgrade`
+from the newest release to this commit (overridden with
+`GIT_DEPS_OVERRIDES` to the checkout's HEAD; it must end at that sha, with
+this checkout's installer and the sha reported), `first` from 0.1.0 to the
+newest release (while that is 0.2.0, which cannot be reached from a
+registered 0.1.0, it asserts and prints that known result); and
+`unreadable` (the newest release with git-semver at an older version and
+one vendor whose URL cannot be read: `all` to this commit must update
+git-semver and git-vendored and exit non-zero naming the other). The cases
+that override to the checkout's HEAD need that commit on GitHub (a pull
+request's head is); run locally on an unpushed commit, they cannot fetch
+it. It runs once without a token and once with `GH_TOKEN` from
 `CICD_WRITE_TOKEN` when the secret is present (a fork's pull request has
 none: anonymous run only). It opens no pull request and pushes nothing. A job gets only
 the secrets it declares (`secrets` in the config): `update-vendored` declares

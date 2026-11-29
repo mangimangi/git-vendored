@@ -14,32 +14,33 @@
 #   2. bootstraps the candidate, this commit's code:
 #      VENDOR_CHECKOUT=<checkout> bash <checkout>/install.sh $(cat VERSION)
 #
-# The cases (the first three are about git-deps):
-#   absent   - git-deps is not installed. Installs $VENDOR_SPEC at
-#              $INSTALL_VERSION through git (`.vendored/install <spec>
-#              --version ...`), then updates it to $UPDATE_VERSION through
-#              the update path (`.vendored/install <name> --version ...`).
-#              After each: the manifest's version is the pinned one, every
-#              file in its .files exists and its .commit is set; each step is
-#              committed, and `.vendored/check --base <install commit>`
-#              passes on the update commit, run as on the vendor's install
-#              branch (CICD_SOURCE_BRANCH and GITHUB_HEAD_REF =
-#              chore/install-<name>). The install prints the one line saying
-#              labels were not consulted.
-#   present  - git-deps $GIT_DEPS_VERSION installed with the candidate's
-#              installer. `.vendored/install git-vendored --version
-#              $LABELLED_VERSION` (labelled `defect` in git-vendored's
-#              git-deps.labels.json, fixed in $FIXED_IN) is refused through
-#              the handover: it exits non-zero, prints the label and `fixed
-#              in $FIXED_IN`, and leaves `git status --porcelain` unchanged.
-#              Then `.vendored/install git-vendored` (latest) installs the
-#              version `git-deps resolve` answers for git-vendored, never
-#              0.0.32 or 0.0.33 (the labelled history).
-#   override - git-deps installed, and GIT_DEPS_OVERRIDES set to override
-#              git-vendored ($GV_URL, the URL the installer asks git-deps
-#              about) to the commit at the head of its main branch (read
-#              with `git ls-remote`). The candidate's installer, run from the
-#              checkout (so no handover to an older installer), refuses
+# No case installs git-deps for the candidate to use: labels and overrides
+# are the candidate's own. The cases:
+#   install  - installs $VENDOR_SPEC at $INSTALL_VERSION through git
+#              (`.vendored/install <spec> --version ...`), then updates it to
+#              $UPDATE_VERSION through the update path (`.vendored/install
+#              <name> --version ...`). After each: the manifest's version is
+#              the pinned one, every file in its .files exists and its
+#              .commit is set; each step is committed, and `.vendored/check
+#              --base <install commit>` passes on the update commit, run as
+#              on the vendor's install branch (CICD_SOURCE_BRANCH and
+#              GITHUB_HEAD_REF = chore/install-<name>). Nothing printed
+#              names git-deps or says labels were not consulted.
+#   labelled - with no git-deps anywhere, `.vendored/install git-vendored
+#              --version $LABELLED_VERSION` (labelled `defect` in
+#              git-vendored's git-deps.labels.json, fixed in $FIXED_IN) is
+#              refused through the handover: it exits non-zero, prints the
+#              label and `fixed in $FIXED_IN`, and leaves `git status
+#              --porcelain` unchanged. Then `.vendored/install git-vendored`
+#              (latest) installs the version this script computes from the
+#              tags and git-deps.labels.json read through git (the newest
+#              vX.Y.Z no `defect` or `eol` label rules out), never 0.0.32 or
+#              0.0.33 (the labelled history).
+#   override - with no git-deps anywhere, GIT_DEPS_OVERRIDES set to
+#              override git-vendored ($GV_URL, by its source URL) to the
+#              commit at the head of its main branch (read with `git
+#              ls-remote`). The candidate's installer, run from the checkout
+#              (so no handover to an older installer), refuses
 #              `git-vendored --pr` before changing anything, then installs
 #              git-vendored at that commit: the manifest's version and
 #              .commit are the sha, and the override line is printed.
@@ -50,6 +51,23 @@
 #              git-vendored is the overridden vendor because its install.sh
 #              installs from VENDOR_CHECKOUT; git-semver's downloads files at
 #              tag v<version>, so it cannot install an unreleased commit.
+#   legacy   - a repository as 0.2.3 left it: git-vendored $LEGACY_RELEASE
+#              bootstrapped from its release and registered, git-deps
+#              $GIT_DEPS_VERSION installed from its release (0.2.3 honours
+#              an override only through git-deps) and $VENDOR_SPEC at
+#              $INSTALL_VERSION. `.vendored/install all` with
+#              GIT_DEPS_OVERRIDES setting git-vendored to the commit under
+#              test upgrades it to the candidate. Then the installed git-deps
+#              and one first on PATH are replaced by tripwires, and the
+#              candidate installs again (`.vendored/install $VENDOR_NAME
+#              --version $UPDATE_VERSION`, then `all` under the override):
+#              both succeed and the tripwire is never run.
+#   remove   - the candidate bootstrapped, $VENDOR_SPEC installed and
+#              committed, then on branch chore/remove-$VENDOR_NAME
+#              `.vendored/remove $VENDOR_NAME --force` (which names that
+#              branch) and a commit: `.vendored/check --base <install
+#              commit>` passes as on chore/remove-$VENDOR_NAME and fails as
+#              on any other branch.
 #   upgrade  - the update job's path, from an installed release to this
 #              commit (gv-27ec). The newest released git-vendored (the
 #              highest v<X.Y.Z> tag of $GV_URL) is bootstrapped with its own
@@ -101,7 +119,10 @@ GIT_DEPS=".vendored/pkg/git-deps/git-deps"
 GV_URL="https://github.com/mangimangi/git-vendored.git"
 LABELLED_VERSION="0.0.33"
 FIXED_IN="0.0.34"
+# Never printed by the candidate: it reads labels itself.
 NOT_CONSULTED="labels were not consulted"
+# The release a repository with git-deps is upgraded from (legacy).
+LEGACY_RELEASE="0.2.3"
 FIRST_RELEASE="0.1.0"
 # The newest release without the gv-27ec fix: from a registered
 # $FIRST_RELEASE, `all` to it leaves git-vendored at $FIRST_RELEASE.
@@ -183,6 +204,11 @@ expect_in() {
     grep -qF -- "$2" "$1" || fail "expected in the output: $2"
 }
 
+# expect_not_in <log> <text>: <text> was not printed.
+expect_not_in() {
+    ! grep -qF -- "$2" "$1" || fail "not expected in the output: $2"
+}
+
 bootstrap() {
     git init -q .
     copy_extraheaders "$PWD"
@@ -206,6 +232,49 @@ tag_commit() {
     local line
     line="$(git ls-remote --tags "$GV_URL" "refs/tags/v$1^{}" "refs/tags/v$1" | tail -n 1)"
     echo "${line%%[[:space:]]*}"
+}
+
+# expected_latest: the newest v<X.Y.Z> of git-vendored no `defect` or `eol`
+# label in its git-deps.labels.json (read from its default branch through
+# git) rules out, without the v.
+expected_latest() {
+    local dir=".git/gv-labels"
+    rm -rf "$dir"
+    git init -q "$dir"
+    git -C "$dir" fetch -q --depth 1 "$GV_URL" HEAD \
+        || fail "cannot fetch the default branch of $GV_URL"
+    git -C "$dir" show FETCH_HEAD:git-deps.labels.json > "$dir.json" 2>/dev/null \
+        || echo '{"format": 1, "versions": {}}' > "$dir.json"
+    git ls-remote --tags --refs "$GV_URL" | python3 -c '
+import json, re, sys
+labels = json.load(open(sys.argv[1])).get("versions", {})
+found = []
+for line in sys.stdin:
+    m = re.fullmatch(r"\S+\s+refs/tags/v(\d+)\.(\d+)\.(\d+)", line.strip())
+    if not m:
+        continue
+    version = ".".join(m.groups())
+    if not any(isinstance(l, dict) and l.get("name") in ("defect", "eol")
+               for l in labels.get("v" + version, [])):
+        found.append(tuple(map(int, m.groups())))
+print(".".join(map(str, max(found))) if found else "")
+' "$dir.json"
+}
+
+# plant_tripwires: the installed git-deps and one first on PATH replaced by
+# a program that records it was run (in .git/git-deps-ran) and fails.
+plant_tripwires() {
+    local marker="$PWD/.git/git-deps-ran" bin="$PWD/.git/tripwire-bin" script
+    script="#!/bin/sh
+echo \"\$0 \$*\" >> '$marker'
+echo '::error::real-install: git-deps was run' >&2
+exit 97"
+    mkdir -p "$bin" "$(dirname "$GIT_DEPS")"
+    printf '%s\n' "$script" > "$GIT_DEPS"
+    printf '%s\n' "$script" > "$bin/git-deps"
+    chmod +x "$GIT_DEPS" "$bin/git-deps"
+    PATH="$bin:$PATH"
+    export PATH
 }
 
 # bootstrap_release <version>: git-vendored <version> as released, installed
@@ -268,12 +337,13 @@ install_git_deps() {
     commit "install git-deps $GIT_DEPS_VERSION"
 }
 
-case_absent() {
+case_install() {
     local base log="$SCRATCH_LOG"
     bootstrap
     run_logged "$log" python3 .vendored/install "$VENDOR_SPEC" --version "$INSTALL_VERSION" \
         || fail "install of $VENDOR_SPEC $INSTALL_VERSION failed"
-    expect_in "$log" "$NOT_CONSULTED"
+    expect_not_in "$log" "$NOT_CONSULTED"
+    expect_not_in "$log" "git-deps not found"
     check_installed "$INSTALL_VERSION"
     commit "install $VENDOR_NAME $INSTALL_VERSION"
     base="$(git rev-parse HEAD)"
@@ -285,10 +355,10 @@ case_absent() {
         python3 .vendored/check --base "$base"
 }
 
-case_present() {
+case_labelled() {
     local before have want log="$SCRATCH_LOG"
     bootstrap
-    install_git_deps
+    [ ! -e "$GIT_DEPS" ] || fail "git-deps is installed"
     before="$(git status --porcelain)"
     if run_logged "$log" python3 .vendored/install git-vendored --version "$LABELLED_VERSION"; then
         fail "git-vendored $LABELLED_VERSION (labelled) was not refused"
@@ -298,21 +368,21 @@ case_present() {
     [ "$(git status --porcelain)" = "$before" ] \
         || fail "the refused install changed the working tree"
     echo "real-install: git-vendored $LABELLED_VERSION refused, nothing changed"
+    want="$(expected_latest)"
+    [ -n "$want" ] || fail "no release of $GV_URL is free of labels"
     python3 .vendored/install git-vendored
     have="$(cat .vendored/manifests/git-vendored.version)"
     case "$have" in
         0.0.32|0.0.33) fail "latest installed the labelled git-vendored $have" ;;
     esac
-    want="$("$GIT_DEPS" resolve --source "git:$GV_URL" --json \
-        | python3 -c 'import json, sys; print(json.load(sys.stdin)["version"])')"
-    [ "$have" = "$want" ] || fail "git-vendored is at $have, git-deps resolves $want"
+    [ "$have" = "$want" ] || fail "git-vendored is at $have, its tags and labels give $want"
     echo "real-install: latest git-vendored is $have, past the labelled history"
 }
 
 case_override() {
     local sha before have log="$SCRATCH_LOG"
     bootstrap
-    install_git_deps
+    [ ! -e "$GIT_DEPS" ] || fail "git-deps is installed"
     sha="$(git ls-remote "$GV_URL" refs/heads/main)"
     sha="${sha%%[[:space:]]*}"
     [ -n "$sha" ] || fail "cannot read the head of $GV_URL main"
@@ -333,6 +403,56 @@ case_override() {
     have="$(cat .vendored/manifests/git-vendored.commit)"
     [ "$have" = "$sha" ] || fail "git-vendored's commit is $have, expected $sha"
     echo "real-install: git-vendored installed at override $sha"
+}
+
+case_legacy() {
+    local sha log="$SCRATCH_LOG"
+    bootstrap_release "$LEGACY_RELEASE"
+    install_git_deps
+    python3 .vendored/install "$VENDOR_SPEC" --version "$INSTALL_VERSION"
+    check_installed "$INSTALL_VERSION"
+    commit "install $VENDOR_NAME $INSTALL_VERSION"
+    sha="$(git -C "$CHECKOUT" rev-parse HEAD)"
+    GIT_DEPS_OVERRIDES="$GV_URL=$sha" run_logged "$log" python3 .vendored/install all \
+        || fail "all from git-vendored $LEGACY_RELEASE with git-deps to $sha failed"
+    expect_gv "$sha" "$sha" "$log"
+    cmp -s .vendored/install "$CHECKOUT/templates/install" \
+        || fail ".vendored/install is not the installer under test"
+    echo "real-install: git-vendored $LEGACY_RELEASE with git-deps $GIT_DEPS_VERSION upgraded to $sha"
+    plant_tripwires
+    run_logged "$log" python3 .vendored/install "$VENDOR_NAME" --version "$UPDATE_VERSION" \
+        || fail "the upgraded installer could not install $VENDOR_NAME $UPDATE_VERSION"
+    check_installed "$UPDATE_VERSION"
+    GIT_DEPS_OVERRIDES="$GV_URL=$sha" run_logged "$log" python3 .vendored/install all \
+        || fail "all under the override after the upgrade failed"
+    expect_gv "$sha" "$sha" "$log"
+    [ ! -e .git/git-deps-ran ] \
+        || fail "the upgraded installer ran git-deps: $(cat .git/git-deps-ran)"
+    echo "real-install: the upgraded installer installed again and never ran git-deps"
+}
+
+case_remove() {
+    local base log="$SCRATCH_LOG" branch="chore/remove-$VENDOR_NAME"
+    bootstrap
+    python3 .vendored/install "$VENDOR_SPEC" --version "$INSTALL_VERSION"
+    check_installed "$INSTALL_VERSION"
+    commit "install $VENDOR_NAME $INSTALL_VERSION"
+    base="$(git rev-parse HEAD)"
+    git checkout -q -b "$branch"
+    run_logged "$log" python3 .vendored/remove "$VENDOR_NAME" --force \
+        || fail ".vendored/remove $VENDOR_NAME failed"
+    expect_in "$log" "$branch"
+    [ ! -e ".vendored/manifests/$VENDOR_NAME.files" ] \
+        || fail "$VENDOR_NAME's manifest is still there after its removal"
+    commit "remove $VENDOR_NAME"
+    CICD_SOURCE_BRANCH="$branch" GITHUB_HEAD_REF="$branch" \
+        run_logged "$log" python3 .vendored/check --base "$base" \
+        || fail "the removal of $VENDOR_NAME on $branch failed the vendor check"
+    if CICD_SOURCE_BRANCH="chore/not-a-removal" GITHUB_HEAD_REF="chore/not-a-removal" \
+        run_logged "$log" python3 .vendored/check --base "$base"; then
+        fail "the removal of $VENDOR_NAME passed the vendor check on another branch"
+    fi
+    echo "real-install: $VENDOR_NAME removed on $branch, the vendor check passed there and only there"
 }
 
 case_upgrade() {
@@ -425,10 +545,10 @@ run_case() {
     echo "real-install: $label run, case $name, passed"
 }
 
-# run_once <label> [token]: the six cases.
+# run_once <label> [token]: the eight cases.
 run_once() {
     local name
-    for name in absent present override upgrade first unreadable; do
+    for name in install labelled override legacy remove upgrade first unreadable; do
         run_case "$name" "$@"
     done
     echo "real-install: $1 run passed"
