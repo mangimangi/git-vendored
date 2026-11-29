@@ -1631,6 +1631,26 @@ def get_pr_metadata(results, skipped=None):
     return meta
 
 
+def _automerge_decision(changed, vendors):
+    """Whether to request auto-merge, and the body line saying so.
+
+    One rule for one vendor and for several: requested when every vendor
+    the pull request changes has `"automerge": true` in its config, not
+    when any one of them has it false or unset. Only the changed vendors
+    decide (one an `all` run skipped, or found current, does not count).
+    """
+    names = [r["vendor"] for r in changed]
+    refusing = [n for n in names
+                if vendors.get(n, {}).get("automerge") is not True]
+    if not refusing:
+        return True, (f"**Auto-merge:** requested: every updated vendor "
+                      f"({', '.join(names)}) allows it (`automerge` is "
+                      "`true`).")
+    verb = "does" if len(refusing) == 1 else "do"
+    return False, (f"**Auto-merge:** not requested: {', '.join(refusing)} "
+                   f"{verb} not allow it (`automerge` is not `true`).")
+
+
 def _pr_metadata(results):
     changed = [r for r in results if r["changed"]]
     if not changed:
@@ -1638,6 +1658,7 @@ def _pr_metadata(results):
 
     config = load_config()
     vendors = config.get("vendors", {})
+    automerge, automerge_line = _automerge_decision(changed, vendors)
 
     if len(results) == 1:
         r = changed[0]
@@ -1651,8 +1672,9 @@ def _pr_metadata(results):
             "body": (
                 f"Automated vendor update for **{r['vendor']}**.\n\n"
                 f"**Version:** `{r['old_version']}` \u2192 `{r['new_version']}`"
+                f"\n\n{automerge_line}"
             ),
-            "automerge": vendor_config.get("automerge", False),
+            "automerge": automerge,
         }
     else:
         vendor_versions = ", ".join(
@@ -1661,8 +1683,9 @@ def _pr_metadata(results):
         return {
             "branch": MULTI_VENDOR_INSTALL_BRANCH,
             "title": f"chore: install {vendor_versions}",
-            "body": f"Automated vendor updates.\n\n**Updated:** {vendor_versions}",
-            "automerge": False,
+            "body": (f"Automated vendor updates.\n\n**Updated:** "
+                     f"{vendor_versions}\n\n{automerge_line}"),
+            "automerge": automerge,
         }
 
 
@@ -1982,10 +2005,20 @@ def create_pull_request(results, skipped=None):
     print(f"Created PR: {pr_url}")
 
     if meta["automerge"]:
-        subprocess.run(
+        merge_result = subprocess.run(
             ["gh", "pr", "merge", pr_url, "--auto", "--squash"],
-            capture_output=True, env=gh_env,
+            capture_output=True, text=True, env=gh_env,
         )
+        if merge_result.returncode == 0:
+            print(f"Auto-merge requested for {pr_url}")
+        else:
+            # Not a failure: where the host does not allow auto-merge the
+            # request is ignored and the pull request stays open.
+            reason = _scrub((merge_result.stdout or "")
+                            + (merge_result.stderr or ""), pr_token)
+            print(f"Auto-merge could not be requested for {pr_url} (the "
+                  f"host may not allow auto-merge here): {reason}; the pull "
+                  "request stays open for a person to merge")
 
     return pr_url
 
