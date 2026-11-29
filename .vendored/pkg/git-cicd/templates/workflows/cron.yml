@@ -2,20 +2,20 @@
 #
 # The workflow for the `cron` trigger (a schedule fires), named `Cron`, so
 # GitHub shows every row as `Cron / <row>`. git-cicd generates one workflow
-# per trigger, each its own file with its own GitHub event, permissions and
-# overlap rule:
+# per trigger, and one per job that allows manual runs, each its own file
+# with its own GitHub event, permissions and overlap rule:
 #
-#   open    Open    .github/workflows/git-cicd-open.yml    (generated)
-#   merge   Merge   .github/workflows/git-cicd-merge.yml   (generated when a job has merge in on)
-#   cron    Cron    .github/workflows/git-cicd-cron.yml    (generated when a job has cron in on)
-#   manual  Manual  .github/workflows/git-cicd-manual.yml  (generated)
+#   open    Open    .github/workflows/git-cicd-open.yml          (generated)
+#   merge   Merge   .github/workflows/git-cicd-merge.yml         (generated when a job has merge in on)
+#   cron    Cron    .github/workflows/git-cicd-cron.yml          (generated when a job has cron in on)
+#   manual  <row>   .github/workflows/git-cicd-manual-<job>.yml  (one per job that allows manual runs)
 #
 # Every generated file is fixed text except this file's schedule block (one
 # entry per distinct cron expression among the config's jobs with cron in
-# on), the manual workflow's form and, in every workflow, the run job of each
-# permission group (below) with the decide output and the report's `needs`
-# that go with it: the only parts of any generated file that vary with the
-# config. With
+# on), the manual workflows' names, jobs and forms, the merge workflow's `branches` and, in
+# every workflow, the runner job of each group of config jobs that declare
+# the same secrets and permissions (below) with the report job that goes with them: the only
+# parts of any generated file that vary with the config. With
 # no such job this file is not generated (GitHub needs an event under on:,
 # and a schedule must never fire with nothing to run); generate removes it
 # and verify fails while it is there. Whoever upgrades git-cicd, or changes
@@ -32,58 +32,94 @@
 # origin/<branch> after a full checkout, so every job on a branch runs on the
 # same commit; a branch that does not exist fails the run with that reason.
 #
-# Permissions: `contents: read` at the top level. The job that runs the
-# config's scripts gets `contents: write` and `pull-requests: write`, and
-# checks out its branch's head with full history and tags. Decide and report
-# get `statuses: write` for the Verdict statuses and `pull-requests: read` to
-# see whether an open pull request owns one.
 #
-# A config job that declares `permissions` beyond this default runs instead
-# in a run job of its own, one per distinct effective permission set, with
-# the id `run-` plus each scope and level beyond the default (for example
-# `run-packages-write`): generate writes it as a copy of `run` whose
-# permissions are the default plus the declaration (the higher level wins,
-# written literally: GitHub takes no expression in a job's `permissions`,
-# and they apply to every matrix entry) and whose matrix is that group's
-# entry of decide's `groups` output; `run` keeps every other job. A group
-# job with nothing to run runs its placeholder entry
-# `(nothing:<id>)`, row `Nothing needed / <repo>:(nothing:<id>)`, with its
-# steps skipped, for the reason `run` does (below).
+# The runner: every job's `runs-on` is the config's top-level `runner` (a
+# label, or a flow list of labels, each letters, digits, `.`, `_` and `-`
+# only, validated before it is written), ubuntu-latest when it is absent.
+# It is the one setting of this file that names something of the runner.
 #
-# Secrets: a job gets only the secrets its config job declares (`secrets`,
-# from the documented set CICD_WRITE_TOKEN, CICD_READ_TOKEN and the
-# deprecated VENDOR_PAT). The step that runs a job has one fixed env line per
-# documented name, which gives the secret only to a matrix entry whose job
-# declares it (decide's `secrets` output, job -> declared names) and the empty
-# string otherwise; the tool removes every undeclared or empty one, so a
-# script sees a secret only when its job declares it and it is set. No config
-# value is written into this file. GITHUB_TOKEN reaches every job.
+# One runner job where it can be. The platform bills every runner job
+# rounded up to a whole minute, so the first job, `decide`, does the whole
+# run when it can: it posts the pending verdict, decides, then runs every
+# needed job that HOLDS NOTHING - declares no secret (`secrets`) and no
+# permission beyond this trigger's default (below) - one after another in
+# this same runner job (`run-jobs`, each with its own setup and result; a
+# failing job does not stop the jobs after it), and reports and posts the
+# final verdict itself. A run whose needed jobs all hold nothing, and a run
+# that needs nothing, is that one runner job. This is a rule, not a switch.
+# The jobs share the checkout, one after another: what one leaves in the
+# working tree the next one sees.
+#
+# A job that declares a secret or a permission beyond the default never
+# shares a runner with the jobs that hold nothing. Jobs that declare the
+# same secrets and permissions share a runner job; nothing that holds less
+# ever shares with something that holds more: the jobs whose declared
+# secrets (as a set) and permissions (the default plus the declaration, the
+# higher level winning) are identical are one group, and generate writes
+# one runner job per group from the template's `run` job. A group of one is
+# `run-<job>` with the job's row name; a group of several is
+# `run-<job>-<job>` with the row `<name> + <name> / <repo>:<job>+<job>`, its
+# jobs one after another, each in its own steps (`Run job <job>`, `Upload
+# the result of <job>`) that run only when decide needed that job, even
+# after a job before it failed. The runner job has the group's permissions
+# (written literally: GitHub takes no expression in a job's `permissions`)
+# and each job's steps one env line per secret it declares (the secret of
+# that name only; names from the documented set CICD_WRITE_TOKEN,
+# CICD_READ_TOKEN and the deprecated VENDOR_PAT); a script sees a secret
+# only when its job declares it and it is set (the tool removes every other
+# documented name). GITHUB_TOKEN reaches every job. A runner job runs only
+# when decide's `own` output names one of its jobs (a job-level `if`; the
+# names are literal text, so a skipped job shows its row, never an
+# expression). Then the last job, `Report / git-cicd:report`, reports over
+# every result, the shared job's included, and posts the final verdict; it
+# runs only when decide's `own_any` output is true, so it exists only in
+# runs that have such a job. Without such a job in the config neither is
+# written, and the file is fixed text.
+#
+# The row name of a runner job of a group is written into this file from
+# the config: `<name> / <repo>:<job>` as a JSON string (a YAML double-quoted
+# scalar), the job name a validated word, and validate refuses a name
+# holding ${{ on such a job. Every fact about the change reaches the tool as
+# an environment variable or through decide's decisions file, never spliced
+# into a command.
+#
+# Rows: `Decide / git-cicd:decide` is the runner job that decides, runs the
+# jobs that hold nothing and, without a job of its own, reports; the jobs it
+# ran are rows of its report (the job summary and the status description),
+# not checks. A group's runner job is its own row (the job's row for a
+# group of one), and `Report / git-cicd:report` reports when there is one.
+#
+# A job that holds nothing runs once per branch in `decide`: on a branch
+# whose head is the commit `decide` checked out, in that checkout; on any
+# other branch, in a git worktree of that branch's head, with the git-cicd
+# and config of that commit. A group of several runs as one matrix over the
+# branches any of its needed jobs runs on (decide's `group_branches`
+# output), each entry running the group's jobs that run on that branch, at
+# most `max_parallel` entries at once. A job of its own runs once per branch
+# as a matrix over its branches (decide's `own_branches` output; the row is the
+# job's row name with the branch appended), at most `max_parallel` at once,
+# each entry checking out its branch's head.
+#
+# Permissions: `contents: read` at the top level. A job that runs the
+# config's scripts gets this trigger's default, `contents: write` and
+# `pull-requests: write`, and checks out its branch's head with full history
+# and tags. `decide` gets that default too, since it runs the jobs that hold
+# nothing, plus `statuses: write` for the Verdict statuses; the report job
+# gets `statuses: write` and `pull-requests: read` to see whether an open
+# pull request owns one.
 #
 # Overlap rule for `cron`: no queue. A schedule event carries the default
 # branch's ref, not the job's branch, so cron runs do not join the queue of
 # Merge and Manual runs; there is no `concurrency` key either.
 #
-# Every row is `<name> / <owner>:<job>`: `Decide / git-cicd:decide`, one
-# `<name> / <repo>:<job>` per job and branch (from the decide job's outputs,
-# data evaluated into the row name, never into a command) and
-# `Report / git-cicd:report`, whose report has one section per branch. Every
-# fact reaches the tool as an environment variable, never spliced into a
-# command.
-#
-# A run that needs no job still runs the `run` job, once, as the placeholder
-# entry `(nothing)`, whose row is `Nothing needed / <repo>:(nothing)` and
-# whose steps are all skipped. The job has no job-level `if`: GitHub does not
-# expand a matrix job's name when the job is skipped before its matrix is
-# evaluated, so a skipped `run` job would show its `name:` expression as raw
-# text.
-#
 # The verdict: one `Verdict / git-cicd:verdict` COMMIT STATUS on the head
 # commit of each branch the run is for. It is set to pending as soon as
 # decide has resolved the heads (the first moment the commits are known), and
-# to the branch's verdict by the last step of report, or to failure when the
+# to the branch's verdict by the last step of the run, or to failure when the
 # report did not run to the end - unless an open pull request has that commit
 # as its head; then the pull request's Open run owns the status and this
-# run's verdict is its `Report / git-cicd:report` check.
+# run's verdict is the check of the job that reported. The report has one
+# section per branch.
 
 name: Cron
 
@@ -96,23 +132,24 @@ permissions:
 jobs:
   decide:
     name: Decide / git-cicd:decide
-    runs-on: ubuntu-latest
+    runs-on: __RUNNER__
     permissions:
-      contents: read
+      contents: write
+      pull-requests: write
       statuses: write
-      pull-requests: read
     outputs:
-      runs: ${{ steps.decide.outputs.runs }}
-      names: ${{ steps.decide.outputs.names }}
-      secrets: ${{ steps.decide.outputs.secrets }}
-__GROUP_OUTPUTS__
-      any: ${{ steps.decide.outputs.any }}
+      own: ${{ steps.decide.outputs.own }}
+      own_any: ${{ steps.decide.outputs.own_any }}
+      own_branches: ${{ steps.decide.outputs.own_branches }}
+      group_branches: ${{ steps.decide.outputs.group_branches }}
+      heads: ${{ steps.decide.outputs.heads }}
       max_parallel: ${{ steps.decide.outputs.max_parallel }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
+          fetch-tags: true
 
       - name: Decide which jobs the schedule needs
         id: decide
@@ -144,65 +181,108 @@ __GROUP_OUTPUTS__
               --silent < /dev/null
           done
 
-      - name: Upload decisions
-        if: always()
+      - name: Run the jobs that hold nothing
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          python3 __TOOL__ run-jobs \
+            --decisions="$RUNNER_TEMP/git-cicd/decisions.json" \
+            --results="$RUNNER_TEMP/git-cicd/results" --setup --log-groups
+
+      - name: Upload decisions and results
+        if: always() && steps.decide.outputs.own_any == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: git-cicd-decisions
-          path: ${{ runner.temp }}/git-cicd/decisions.json
+          name: git-cicd-shared
+          path: ${{ runner.temp }}/git-cicd
           if-no-files-found: ignore
 
+      - name: Verify the workflows match the config
+        if: always() && steps.decide.outputs.own_any != 'true'
+        continue-on-error: true
+        run: python3 __TOOL__ verify
+
+      - name: Report
+        if: always() && steps.decide.outputs.own_any != 'true'
+        run: |
+          mkdir -p "$RUNNER_TEMP/git-cicd/results"
+          python3 __TOOL__ report --trigger=cron \
+            --decisions="$RUNNER_TEMP/git-cicd/decisions.json" \
+            --results="$RUNNER_TEMP/git-cicd/results" \
+            --verdict-out="$RUNNER_TEMP/git-cicd/verdict.txt"
+
+      - name: Set the Verdict / git-cicd:verdict status
+        if: always() && steps.decide.outputs.own_any != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VERDICT="$RUNNER_TEMP/git-cicd/verdict.txt"
+          DECISIONS="$RUNNER_TEMP/git-cicd/decisions.json"
+          if [ ! -f "$VERDICT" ] && [ -s "$DECISIONS" ]; then
+            jq -r '.heads[] | select(. != null) | . + "\tfailure\tFAILED - the report did not run to the end (see the Decide / git-cicd:decide job)"' \
+              "$DECISIONS" | sort -u > "$VERDICT"
+          fi
+          touch "$VERDICT"
+          while IFS="$(printf '\t')" read -r HEAD_SHA STATE DESCRIPTION; do
+            export HEAD_SHA
+            OPEN_PRS="$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/pulls" \
+              --jq '[.[] | select(.state == "open" and .head.sha == env.HEAD_SHA)] | length' < /dev/null)"
+            if [ "$OPEN_PRS" != "0" ]; then
+              echo "an open pull request has $HEAD_SHA as its head: its Open run sets the Verdict / git-cicd:verdict status; this run's verdict is the Decide / git-cicd:decide check"
+              continue
+            fi
+            gh api --method POST "repos/$GITHUB_REPOSITORY/statuses/$HEAD_SHA" \
+              -f state="$STATE" -f context="Verdict / git-cicd:verdict" \
+              -f description="$DESCRIPTION" \
+              -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
+              --silent < /dev/null
+          done < "$VERDICT"
+
   run:
-    name: ${{ fromJSON(needs.decide.outputs.names)[matrix.entry.job] }} / ${{ github.event.repository.name }}:${{ matrix.entry.job }}
+    name: __ROW__
     needs: decide
-    runs-on: ubuntu-latest
+    if: contains(needs.decide.outputs.own, '"__JOB__"')
+    runs-on: __RUNNER__
     permissions:
-      contents: write
-      pull-requests: write
+__PERMISSIONS__
     strategy:
       fail-fast: false
       max-parallel: ${{ fromJSON(needs.decide.outputs.max_parallel) }}
       matrix:
-        entry: ${{ fromJSON(needs.decide.outputs.runs) }}
+        branch: ${{ fromJSON(needs.decide.outputs.own_branches)['__JOB__'] }}
     steps:
       - name: Checkout repository
-        if: matrix.entry.job != '(nothing)'
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           fetch-tags: true
-          ref: ${{ matrix.entry.sha }}
+          ref: ${{ fromJSON(needs.decide.outputs.heads)[matrix.branch] }}
 
       - name: Run job
-        if: matrix.entry.job != '(nothing)'
         env:
-          JOB: ${{ matrix.entry.job }}
-          BRANCH: ${{ matrix.entry.branch }}
-          HEAD_SHA: ${{ matrix.entry.sha }}
+          BRANCH: ${{ matrix.branch }}
+          HEAD_SHA: ${{ fromJSON(needs.decide.outputs.heads)[matrix.branch] }}
           GITHUB_TOKEN: ${{ github.token }}
-          CICD_WRITE_TOKEN: ${{ contains(fromJSON(needs.decide.outputs.secrets)[matrix.entry.job], 'CICD_WRITE_TOKEN') && secrets.CICD_WRITE_TOKEN || '' }}
-          CICD_READ_TOKEN: ${{ contains(fromJSON(needs.decide.outputs.secrets)[matrix.entry.job], 'CICD_READ_TOKEN') && secrets.CICD_READ_TOKEN || '' }}
-          VENDOR_PAT: ${{ contains(fromJSON(needs.decide.outputs.secrets)[matrix.entry.job], 'VENDOR_PAT') && secrets.VENDOR_PAT || '' }}
+__SECRETS__
         run: |
           mkdir -p "$RUNNER_TEMP/git-cicd"
-          python3 __TOOL__ run-job "$JOB" --trigger=cron --target="$BRANCH" \
+          python3 __TOOL__ run-job __JOB__ --trigger=cron --target="$BRANCH" \
             --source="$BRANCH" --base="$HEAD_SHA" --head="$HEAD_SHA" \
-            --setup --result="$RUNNER_TEMP/git-cicd/result.json"
+            --setup --log-groups --result="$RUNNER_TEMP/git-cicd/result.json"
 
       - name: Upload result
-        if: always() && matrix.entry.job != '(nothing)'
+        if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: git-cicd-result-${{ matrix.entry.key }}
+          name: git-cicd-result-__JOB__-${{ strategy.job-index }}
           path: ${{ runner.temp }}/git-cicd/result.json
           if-no-files-found: ignore
-__GROUP_JOBS__
 
   verdict:
     name: Report / git-cicd:report
-    needs: [decide, run__GROUP_NEEDS__]
-    if: always()
-    runs-on: ubuntu-latest
+    needs: [decide__OWN_NEEDS__]
+    if: always() && needs.decide.outputs.own_any == 'true'
+    runs-on: __RUNNER__
     permissions:
       contents: read
       statuses: write
@@ -226,7 +306,7 @@ __GROUP_JOBS__
           DIR="$RUNNER_TEMP/git-cicd/artifacts"
           mkdir -p "$DIR"
           python3 __TOOL__ report --trigger=cron \
-            --decisions="$DIR/git-cicd-decisions/decisions.json" \
+            --decisions="$DIR/git-cicd-shared/decisions.json" \
             --results="$DIR" --verdict-out="$RUNNER_TEMP/git-cicd/verdict.txt"
 
       - name: Set the Verdict / git-cicd:verdict status
@@ -235,7 +315,7 @@ __GROUP_JOBS__
           GH_TOKEN: ${{ github.token }}
         run: |
           VERDICT="$RUNNER_TEMP/git-cicd/verdict.txt"
-          DECISIONS="$RUNNER_TEMP/git-cicd/artifacts/git-cicd-decisions/decisions.json"
+          DECISIONS="$RUNNER_TEMP/git-cicd/artifacts/git-cicd-shared/decisions.json"
           if [ ! -f "$VERDICT" ] && [ -s "$DECISIONS" ]; then
             jq -r '.heads[] | select(. != null) | . + "\tfailure\tFAILED - the report did not run to the end (see the Report / git-cicd:report job)"' \
               "$DECISIONS" | sort -u > "$VERDICT"

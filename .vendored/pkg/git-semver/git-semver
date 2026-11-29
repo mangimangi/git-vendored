@@ -20,7 +20,9 @@ Subcommands:
                                      Fail when a change touches configured files
                                      without raising the version; in fixing mode
                                      also commit the missing patch bump and
-                                     push it with CICD_WRITE_TOKEN
+                                     push it with CICD_WRITE_TOKEN (by default
+                                     no commit it cannot push; --fix commits
+                                     anyway)
 
 Config: .vendored/configs/git-semver.json (see README for schema)
 """
@@ -945,8 +947,9 @@ def require_on_default_branch(config, rev="HEAD"):
 
 # ── Dependency overrides ────────────────────────────────────────────────────
 #
-# git-deps lets a run resolve a dependency to an unreleased ref through
-# GIT_DEPS_OVERRIDES. A version built or tested that way is not released:
+# An installer (git-vendored) installs a tool at an unreleased ref for one
+# run, for a test, under GIT_DEPS_OVERRIDES (a historical name, kept because
+# installers read it). A version built or tested that way is not released:
 # every path that creates or pushes a version tag or creates a release first
 # asks require_no_override, which only checks that the variable is non-empty
 # (its value is neither parsed nor printed).
@@ -1050,20 +1053,32 @@ def push_refusal(token, source, target, head_sha, env):
     return None
 
 
-def push_fix(raised, sha, head_sha, args):
-    """Push the fix commit to the pull request's source branch, if allowed.
-
-    Prints what happened; the token never appears in the output. Returns
-    True when pushed.
-    """
+def push_target(args):
+    """(token, source, target, env) for pushing the fix commit."""
     token = os.environ.get("CICD_WRITE_TOKEN", "")
     source = (getattr(args, "source_branch", None)
               or os.environ.get("CICD_SOURCE_BRANCH", ""))
     target = (getattr(args, "target_branch", None)
               or os.environ.get("CICD_TARGET_BRANCH", ""))
     env = token_git_env(token) if token else None
+    return token, source, target, env
 
-    reason = push_refusal(token, source, target, head_sha, env)
+
+def print_fix_commands(labels):
+    """One `fix:` line per component label, naming the bump command."""
+    for label in labels:
+        command = bump_fix_command(None if label == "root" else label)
+        print(f"  fix: run `{command}` on the branch and push the commit")
+
+
+def push_fix(raised, sha, args, reason):
+    """Push the fix commit to the pull request's source branch, if allowed.
+
+    `reason` is push_refusal's answer, decided before the commit was made
+    (None: push). Prints what happened; the token never appears in the
+    output. Returns True when pushed.
+    """
+    token, source, _, env = push_target(args)
     if reason is None:
         result = git("push", PUSH_REMOTE, f"HEAD:refs/heads/{source}",
                      check=False, env=env)
@@ -1076,9 +1091,8 @@ def push_fix(raised, sha, head_sha, args):
         reason = f"git push failed: {redact(output, token)}"
 
     print(f"Not pushing the bump: {reason}")
-    for label, _, _ in raised:
-        command = bump_fix_command(None if label == "root" else label)
-        print(f"  fix: run `{command}` on the branch and push the commit")
+    print(f"Commit {sha} was made here and not pushed")
+    print_fix_commands(label for label, _, _ in raised)
     return False
 
 
@@ -1098,12 +1112,16 @@ def cmd_check_bump(args):
     that went down, is malformed or is missing is an error and no commit is
     made at all.
 
-    The fix commit is then pushed to the pull request's source branch
+    The fix commit is pushed to the pull request's source branch
     (--source-branch/--target-branch, else CICD_SOURCE_BRANCH/
-    CICD_TARGET_BRANCH) with CICD_WRITE_TOKEN, never forced. It is not
-    pushed, with a reason and the command to run, when there is no token,
-    no source branch, or the source branch is the target or a release
-    branch, is not on origin (a fork) or moved on from the head.
+    CICD_TARGET_BRANCH) with CICD_WRITE_TOKEN, never forced. Whether it
+    can be pushed is decided before anything is written: it cannot when
+    there is no token, no source branch, or the source branch is the
+    target or a release branch, is not on origin (a fork) or moved on from
+    the head. Then, by default, no commit is made and nothing in the
+    working tree or index changes; the reason and the command to run are
+    printed. An explicit --fix makes the commit anyway and says it was not
+    pushed.
 
     Returns 0 when every component passes, 1 otherwise (including when a
     fix commit was made or pushed: the commit under test still lacked the
@@ -1143,12 +1161,20 @@ def cmd_check_bump(args):
         return 1
 
     head_sha = git("rev-parse", f"{head}^{{commit}}").stdout.strip()
+    token, source, target, env = push_target(args)
+    reason = push_refusal(token, source, target, head_sha, env)
+    if reason is not None and getattr(args, "fix", None) is not True:
+        print(f"Not making the bump: it could not be pushed: {reason}")
+        print("  (pass --fix to make the commit here anyway)")
+        print_fix_commands(s or "root" for s in fixable)
+        return 1
+
     raised, sha = fix_missing_bumps(config, base, head, fixable)
     for label, old, new in raised:
         print(f"Raised {label}: {old} -> {new}")
     print(f"Made commit {sha} with the missing bump; the commit under test "
           "still lacked it")
-    push_fix(raised, sha, head_sha, args)
+    push_fix(raised, sha, args, reason)
     return 1
 
 
@@ -1695,8 +1721,9 @@ def build_parser():
     fix_group = check_bump_parser.add_mutually_exclusive_group()
     fix_group.add_argument(
         "--fix", dest="fix", action="store_true", default=None,
-        help="Raise a missing version by a patch and commit it (default: "
-             "push_bump, on with bump_on pull_request)",
+        help="Raise a missing version by a patch and commit it, even when "
+             "it cannot be pushed (default: push_bump, on with bump_on "
+             "pull_request, which commits only a bump it can push)",
     )
     fix_group.add_argument(
         "--no-fix", dest="fix", action="store_false",
