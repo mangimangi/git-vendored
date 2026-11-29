@@ -9,6 +9,45 @@
 - **git-deps is never run.** Neither an installed `.vendored/pkg/git-deps/git-deps` nor a `git-deps` on `PATH` is called, by the installer or the handover. A repository with git-deps installed as a vendor keeps it as an ordinary vendor (listed, updated by `all`, removable with `.vendored/remove git-deps`).
 - **A vendor is removed through a pull request.** `.vendored/check` reads the vendors registered at the base: a vendor there and not on the branch is a removal, accepted only on `chore/remove-<vendor>` (or `chore/remove-<vendor>/...`) and only when complete, as `.vendored/remove` leaves it; anywhere else, or when partial, it is a violation. `.vendored/remove` prints that branch name, keeps a file another vendor's manifest lists, and says the change goes in a pull request the repository's owner merges.
 
+## [0.2.4] - 2026-11-29
+
+### Changed
+- eval: finalization commit (uncommitted changes)
+- pearls: create defect gv-4842.9 for gv-4842.5
+- pearls: create defect gv-4842.8 for gv-4842.5
+- pearls: create defect gv-4842.7 for gv-4842.5
+- pearls: create defect gv-4842.6 for gv-4842.5
+- pearls: eval gv-4842.5
+- pearls: eval gv-4842.4
+- pearls: eval gv-4842.3
+- pearls: eval gv-4842.2
+- pearls: eval gv-4842.1
+- implement: finalization commit (uncommitted changes)
+- pearls: gv-4842.5 implemented
+- implement gv-4842.5: real-install proves native labels, overrides, the 0.2.3+git-deps upgrade and a removal
+- pearls: gv-4842.4 implemented
+- implement gv-4842.4: git-deps is never called; the handover resolves natively
+- pearls: gv-4842.2 implemented
+- implement gv-4842.2: git-vendored parses GIT_DEPS_OVERRIDES itself
+- pearls: gv-4842.3 implemented
+- pearls: gv-4842.1 implemented
+- implement gv-4842.3: a removal on chore/remove-<vendor> passes the vendor check
+- implement gv-4842.1: git-vendored reads a publisher's labels itself
+- estimate: finalization commit (uncommitted changes)
+- pearls: estimate gv-4842.5
+- pearls: estimate gv-4842.3
+- pearls: estimate gv-4842.2
+- refine: finalization commit (uncommitted changes)
+- chore: refine gv-4842 into gv-4842.1-.5
+- pearls: create issue gv-4842.5
+- pearls: create issue gv-4842.4
+- pearls: create issue gv-4842.3
+- pearls: create issue gv-4842.2
+- pearls: create issue gv-4842.1
+- create epic gv-4842: The installer reads labels and installs at a ref by itself; a removal is a path the vendor check accepts
+- chore: install git-dev v0.1.1 (#173)
+- chore: install git-vendored v0.2.3 (#172)
+
 ## [0.2.3] - 2026-11-29
 
 **A private vendor stays private, and one vendor that cannot be read no longer stops the update for every vendor.**
