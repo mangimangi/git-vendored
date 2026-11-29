@@ -11,7 +11,11 @@ Usage:
     python3 .vendored/check --staged
 
 Modes:
-    (default)       Diff against base ref (for CI / PR checks). Only commits
+    (default)       Diff against base ref (for CI / PR checks). A file is
+                    checked when the branch's commits since the merge base
+                    touched it and its content differs from the base
+                    ref's (a file the branch's history touched but whose
+                    content equals the base's is not). Only commits
                     in <base>..HEAD are read; when the working tree or the
                     index holds changes outside that range, one note line
                     says so (it does not change the exit code).
@@ -113,22 +117,39 @@ def load_config(config_path=".vendored/config.json"):
         return json.load(f)
 
 
-def get_changed_files(base_ref):
-    """Get list of files changed relative to base_ref."""
+def _diff_names(*refs):
+    """Run `git diff --name-only <refs...>`. Returns (returncode, names, stderr)."""
     result = subprocess.run(
-        ["git", "diff", "--name-only", f"{base_ref}...HEAD"],
+        ["git", "diff", "--name-only", *refs],
         capture_output=True, text=True
     )
-    if result.returncode != 0:
-        # Fallback: try without three-dot syntax
-        result = subprocess.run(
-            ["git", "diff", "--name-only", base_ref, "HEAD"],
-            capture_output=True, text=True
-        )
-        if result.returncode != 0:
-            print(f"Failed to get changed files: {result.stderr.strip()}")
-            sys.exit(1)
-    return [f for f in result.stdout.strip().split("\n") if f]
+    names = [f for f in result.stdout.strip().split("\n") if f]
+    return result.returncode, names, result.stderr
+
+
+def get_changed_files(base_ref):
+    """Get the files this branch would change in base_ref.
+
+    A file counts when both hold:
+
+    - the branch's own commits touched it (`git diff <base>...HEAD`: since
+      the merge base, so a branch merely behind base is not flagged), and
+    - its content at HEAD differs from base_ref's (`git diff <base> HEAD`),
+      so a file the branch's history touched but whose content equals the
+      target's (a branch based on a squash-merged, rebuilt base) does not.
+
+    Without a merge base only the content diff of the two refs is used.
+    """
+    code, content_diff, stderr = _diff_names(base_ref, "HEAD")
+    if code != 0:
+        print(f"Failed to get changed files: {stderr.strip()}")
+        sys.exit(1)
+    code, own_changes, _ = _diff_names(f"{base_ref}...HEAD")
+    if code != 0:
+        # No merge base: judge by content alone
+        return content_diff
+    differing = set(content_diff)
+    return [f for f in own_changes if f in differing]
 
 
 def get_staged_files():

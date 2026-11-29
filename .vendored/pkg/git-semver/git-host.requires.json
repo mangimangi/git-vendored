@@ -1,0 +1,26 @@
+{
+  "format": 1,
+  "tool": "git-semver",
+  "requires": [
+    {
+      "fact": "tag.protected",
+      "pattern": "v*",
+      "move": false,
+      "delete": false,
+      "why": "A released version's tag must never point at another commit, since git-semver reads tags as the record of what was released and never moves or deletes one itself."
+    },
+    {
+      "fact": "tag.protected",
+      "pattern": "*/v*",
+      "move": false,
+      "delete": false,
+      "why": "A subdirectory component's released version tag must never point at another commit, for the same reason as a root version tag."
+    },
+    {
+      "fact": "branch.up_to_date_before_merge",
+      "pattern": "main",
+      "is": true,
+      "why": "In the documented setup, where each change request into main raises the version before it merges (git-semver's bump_on setting), two change requests can otherwise raise it to the same number and the second one's release then fails."
+    }
+  ]
+}
