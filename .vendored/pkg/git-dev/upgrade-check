@@ -26,11 +26,20 @@ import urllib.parse
 from pathlib import Path
 
 # Kept equal to git-dev's VERSION (a test compares them).
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 
 TOOLS = ("git-vendored", "git-semver", "git-cicd", "git-deps")
 REQUIRED_TOOLS = ("git-vendored", "git-semver", "git-cicd")
 BASELINES_ENV = "UPGRADE_CHECK_BASELINES"
+
+# The version requests a baseline resolves at run time: the newest release,
+# and the release before it (the second-highest version tag; nothing is
+# skipped by label).
+LATEST = "latest"
+PREVIOUS = "previous"
+REQUESTS = (LATEST, PREVIOUS)
+# A baseline's key saying git-vendored is registered after the start.
+REGISTERED = "registered"
 
 STEP_START = "start"
 STEP_RELEASES = "to the releases"
@@ -89,8 +98,10 @@ tools, then to the commit under test, and prove each upgrade.
 For each baseline in baselines.json (beside this script, or the file named by
 --baselines or $UPGRADE_CHECK_BASELINES), in a fresh scratch repository:
 
-  1. start: bootstrap git-vendored at the baseline version, install the
-     other tools at theirs, write a git-cicd and a git-semver config; commit
+  1. start: bootstrap git-vendored at the baseline version (latest,
+     previous: the release before the newest, or X.Y.Z), install the other
+     tools at theirs, register git-vendored when the baseline says
+     "registered": true, write a git-cicd and a git-semver config; commit
   2. to the releases: .vendored/install all, as the update job runs it; commit
   3. to the commit under test: when the caller (the current directory) is a
      checkout of one of the tools, install that tool at the commit under test
@@ -171,9 +182,11 @@ def default_baselines_path():
 def load_baselines(path):
     """Read a baselines file: ({tool: source}, {baseline: {tool: version}}).
 
-    A version is 'latest' (the newest release, resolved at run time) or
+    A version is 'latest' (the newest release, resolved at run time),
+    'previous' (the release before the newest, resolved at run time) or
     X.Y.Z. Every baseline names git-vendored, git-semver and git-cicd, and
-    may name git-deps; every tool it names has a source.
+    may name git-deps; every tool it names has a source. A baseline may say
+    "registered": true (git-vendored is registered after the start).
     """
     try:
         data = json.loads(Path(path).read_text())
@@ -207,14 +220,19 @@ def load_baselines(path):
             if tool not in versions:
                 errors.append(f"baselines: {name}: no version for {tool}")
         for tool, version in versions.items():
-            if tool not in TOOLS:
+            if tool == REGISTERED:
+                if not isinstance(version, bool):
+                    errors.append(f"baselines: {name}: {REGISTERED}: "
+                                  "expected true or false")
+            elif tool not in TOOLS:
                 errors.append(f"baselines: {name}: unknown tool {tool!r}")
             elif tool not in sources:
                 errors.append(f"baselines: {name}: {tool} has no source "
                               "under tools")
-            elif version != "latest" and parse_version(version) is None:
+            elif version not in REQUESTS and parse_version(version) is None:
                 errors.append(f"baselines: {name}: {tool}: version "
-                              f"{version!r} is neither latest nor X.Y.Z")
+                              f"{version!r} is neither latest, previous nor "
+                              "X.Y.Z")
         baselines[name] = dict(versions)
     if errors:
         raise UsageError(f"baselines file {path}:\n  " + "\n  ".join(errors))
@@ -388,10 +406,21 @@ class Tags:
                                              self.sources[tool]])
         return max(tags)
 
+    def previous(self, tool, step):
+        """The release before the newest (the second-highest version tag;
+        nothing is skipped by label), and whether the tool has only one
+        release (then it is that one)."""
+        self.newest(tool, step)
+        versions = sorted(self.of(tool, step))
+        return (versions[-2], False) if len(versions) > 1 else (versions[0],
+                                                                 True)
+
     def resolve(self, tool, request, step):
         """The version and tag a baseline's request names."""
-        if request == "latest":
+        if request == LATEST:
             version = self.newest(tool, step)
+        elif request == PREVIOUS:
+            version = self.previous(tool, step)[0]
         else:
             version = parse_version(request)
             if version not in self.of(tool, step):
@@ -409,7 +438,9 @@ class Baseline:
 
     def __init__(self, name, requests, ctx):
         self.name = name
-        self.requests = requests
+        self.requests = {tool: request for tool, request in requests.items()
+                         if tool in TOOLS}
+        self.registered = requests.get(REGISTERED) is True
         self.ctx = ctx
         self.out = ctx.out
         self.home = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=ctx.scratch))
@@ -514,8 +545,16 @@ class Baseline:
                 "through gh api, which needs gh on PATH and GH_TOKEN or "
                 "GITHUB_TOKEN set (a git-cicd job is given GITHUB_TOKEN)",
                 unchecked=True)
+        for tool, request in self.requests.items():
+            if request == PREVIOUS and tags.previous(tool, self.step)[1]:
+                self.say(f"note: {tool} has only one release "
+                         f"({format_version(versions[tool][0])}), so there is "
+                         "no release before the newest: the baseline starts "
+                         "it at that one")
         described = ", ".join(f"{tool} {format_version(versions[tool][0])}"
                               for tool in TOOLS if tool in versions)
+        if self.registered:
+            described += " (git-vendored registered)"
         self.say(f"install {described}")
         self.repo.mkdir()
         self.git("init", "--quiet", "--initial-branch=main")
@@ -549,8 +588,28 @@ class Baseline:
             self.install([install_target(self.ctx.sources[tool]),
                           "--version", version],
                          what=f"installing {tool} {version} failed")
+        if self.registered:
+            self.register(format_version(versions["git-vendored"][0]))
         self.write_configs()
         self.commit(f"upgrade-check: baseline {self.name}")
+
+    def register(self, version):
+        """Register git-vendored the way a repository gets there: the
+        installed installer updates git-vendored by name at its own version
+        (GIT_VENDORED_HANDOVER set to it, so there is no handover)."""
+        self.say(f"register git-vendored: the installed installer updates "
+                 f"git-vendored by name at its own version {version} "
+                 f"(GIT_VENDORED_HANDOVER={version})")
+        command = ["git-vendored", "--version", version]
+        self.install(command, what="registering git-vendored failed",
+                     env={"GIT_VENDORED_HANDOVER": version})
+        if not (self.repo / ".vendored/manifests/git-vendored.registry"
+                ).is_file():
+            raise StepFailed(self.step, "git-vendored",
+                             "git-vendored is not registered (no .vendored/"
+                             "manifests/git-vendored.registry) after updating "
+                             "it by name", self.python(".vendored/install")
+                             + command)
 
     def write_configs(self):
         """A git-cicd config with a job of each trigger kind (as many kinds as
@@ -710,7 +769,10 @@ class Baseline:
         self.say("git status is clean")
 
     def prove_versions(self, overrides):
+        """Every installed tool at the expected version; one failure naming
+        each tool left behind."""
         expected = []
+        behind = []
         for tool in TOOLS:
             if not self.installed(tool):
                 continue
@@ -718,22 +780,28 @@ class Baseline:
                 commit = self.manifest(tool, "commit")
                 expected.append(f"{tool} at {self.ctx.sha}")
                 if commit != self.ctx.sha:
-                    raise StepFailed(
-                        self.step, tool, f"{tool}'s manifest holds commit "
-                        f"{commit}, not the commit under test {self.ctx.sha}",
-                        ["cat", f".vendored/manifests/{tool}.commit"],
-                        commit or "(no .commit file)")
+                    behind.append((tool, f"{tool}'s manifest holds commit "
+                                   f"{commit}, not the commit under test "
+                                   f"{self.ctx.sha}", f"{tool}.commit",
+                                   commit or "(no .commit file)"))
                 continue
             want = self.expected(tool)
             have = self.installed_version(tool)
             expected.append(f"{tool} {format_version(want)}")
             if have != want:
-                raise StepFailed(
-                    self.step, tool, f"{tool} is at "
-                    f"{self.manifest(tool, 'version')}, not the expected "
-                    f"{format_version(want)}",
-                    ["cat", f".vendored/manifests/{tool}.version"],
-                    self.manifest(tool, "version") or "")
+                behind.append((tool, f"{tool} is at "
+                               f"{self.manifest(tool, 'version')}, not the "
+                               f"expected {format_version(want)}",
+                               f"{tool}.version",
+                               self.manifest(tool, "version") or ""))
+        if behind:
+            raise StepFailed(
+                self.step, ", ".join(tool for tool, *_ in behind),
+                f"{len(behind)} tool(s) left behind: "
+                + "; ".join(message for _, message, *_ in behind),
+                ["cat"] + [f".vendored/manifests/{name}"
+                           for _, _, name, _ in behind],
+                "\n".join(f"{name}: {text}" for _, _, name, text in behind))
         self.say("every tool is at the expected version: " + ", ".join(expected))
 
     def install_branch(self, base, sha):
