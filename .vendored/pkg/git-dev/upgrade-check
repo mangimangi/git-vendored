@@ -26,20 +26,35 @@ import urllib.parse
 from pathlib import Path
 
 # Kept equal to git-dev's VERSION (a test compares them).
-VERSION = "0.1.1"
+VERSION = "0.2.0"
 
-TOOLS = ("git-vendored", "git-semver", "git-cicd", "git-deps")
+# git-deps is retired (git-vendored 0.3.0 reads labels and overrides
+# itself); it stays a tool a baseline may name, so that a repository which
+# still has it installed is proven to upgrade cleanly. Nothing runs it.
+TOOLS = ("git-vendored", "git-semver", "git-cicd", "git-host", "git-deps")
 REQUIRED_TOOLS = ("git-vendored", "git-semver", "git-cicd")
 BASELINES_ENV = "UPGRADE_CHECK_BASELINES"
 
 # The version requests a baseline resolves at run time: the newest release,
 # and the release before it (the second-highest version tag; nothing is
-# skipped by label).
+# skipped by label). What an update is expected to install is another
+# matter: the newest release no label rules out (Tags.released).
 LATEST = "latest"
 PREVIOUS = "previous"
 REQUESTS = (LATEST, PREVIOUS)
 # A baseline's key saying git-vendored is registered after the start.
 REGISTERED = "registered"
+
+# A publisher's labels: git-deps.labels.json at the root of its default
+# branch, format 1 ({"format": 1, "versions": {"<tag>": [{"name": ...}]}}),
+# as git-vendored documents them. The check reads the file itself, through
+# git, so that it never takes its expectation from the tool it checks.
+LABELS_FILE = "git-deps.labels.json"
+LABELS_FORMAT = 1
+RULES_OUT = ("defect", "eol")
+
+# Where git-host finds the requirement files the installed tools ship.
+REQUIRES_GLOB = ".vendored/pkg/*/git-host.requires.json"
 
 STEP_START = "start"
 STEP_RELEASES = "to the releases"
@@ -56,7 +71,7 @@ HANDOVER_FROM = (0, 1, 0)
 # because a git-vendored older than READS_WITH_GIT reads every vendor, public
 # or not, through `gh api`, as its update job did with that token.
 TOKEN_NAMES = ("CICD_WRITE_TOKEN", "CICD_READ_TOKEN", "VENDOR_PAT", "GH_TOKEN",
-               "GITHUB_TOKEN")
+               "GITHUB_TOKEN", "GIT_HOST_TOKEN")
 PASSED_TOKENS = ("GH_TOKEN", "GITHUB_TOKEN")
 READS_WITH_GIT = (0, 0, 32)
 # Variables of the caller's run that would change what a tool in the scratch
@@ -105,13 +120,19 @@ For each baseline in baselines.json (beside this script, or the file named by
   2. to the releases: .vendored/install all, as the update job runs it; commit
   3. to the commit under test: when the caller (the current directory) is a
      checkout of one of the tools, install that tool at the commit under test
-     ($CICD_HEAD, else HEAD) with GIT_DEPS_OVERRIDES; commit. Skipped, and
-     said so, when the caller is not one of the tools.
+     ($CICD_HEAD, else HEAD) with GIT_DEPS_OVERRIDES, which git-vendored
+     reads itself (the tool is installed by name first when the baseline
+     does not have it); commit. Skipped, and said so, when the caller is not
+     one of the tools.
 
-After steps 2 and 3 it proves: every tool at the expected version,
+After steps 2 and 3 it proves: every tool at the expected version (the
+newest release that no defect or eol label in the source's
+git-deps.labels.json rules out, read by the check itself through git),
 .vendored/check on each install commit, git-cicd generate (no change) and
 verify, git-cicd decide for each trigger, git-semver version and check-bump,
-a second .vendored/install all changing nothing, and a clean git status.
+git-host --version and git-host check finding every installed
+git-host.requires.json valid (no host is read), a second .vendored/install
+all changing nothing, and a clean git status.
 
 Exit codes: 0 every baseline passed; 1 a baseline failed or could not be
 checked (every baseline still runs); 2 a usage or baselines-file error.
@@ -185,8 +206,9 @@ def load_baselines(path):
     A version is 'latest' (the newest release, resolved at run time),
     'previous' (the release before the newest, resolved at run time) or
     X.Y.Z. Every baseline names git-vendored, git-semver and git-cicd, and
-    may name git-deps; every tool it names has a source. A baseline may say
-    "registered": true (git-vendored is registered after the start).
+    may name git-host and git-deps; every tool it names has a source. A
+    baseline may say "registered": true (git-vendored is registered after
+    the start).
     """
     try:
         data = json.loads(Path(path).read_text())
@@ -302,8 +324,8 @@ def install_target(source):
 
 
 def registry_url(repo):
-    """The URL git-vendored asks git-deps about for a registry repo:
-    owner/repo means https://github.com/owner/repo.git."""
+    """The source URL git-vendored matches a GIT_DEPS_OVERRIDES key against
+    for a registry repo: owner/repo means https://github.com/owner/repo.git."""
     if "://" not in repo and re.match(r"^[^/:@\s]+/[^/:@\s]+$", repo) \
             and not os.path.exists(repo):
         return f"https://github.com/{repo}.git"
@@ -367,14 +389,46 @@ def scratch_env(environ, home):
     return env
 
 
+def parse_labels(text):
+    """{tag: [label, ...]} from a labels file's text, or raise ValueError
+    saying why it cannot be read (not JSON, not an object, a format other
+    than 1, versions not an object of lists of objects)."""
+    try:
+        data = json.loads(text)
+    except ValueError as exc:
+        raise ValueError(f"it is not valid JSON ({exc})")
+    if not isinstance(data, dict):
+        raise ValueError("it is not a JSON object")
+    fmt = data.get("format")
+    if fmt != LABELS_FORMAT or isinstance(fmt, bool):
+        raise ValueError(f"it has format {fmt!r}; the check reads format "
+                         f"{LABELS_FORMAT}")
+    versions = data.get("versions", {})
+    if not isinstance(versions, dict) or not all(
+            isinstance(labels, list)
+            and all(isinstance(label, dict) for label in labels)
+            for labels in versions.values()):
+        raise ValueError('"versions" is not an object of lists of objects')
+    return versions
+
+
+def ruling_labels(labels, tag):
+    """The names of tag's labels that rule it out (defect, eol); a label
+    name the check does not know rules nothing out."""
+    return [label["name"] for label in labels.get(tag, [])
+            if label.get("name") in RULES_OUT]
+
+
 class Tags:
-    """Each tool's version tags, read once per run with git ls-remote."""
+    """Each tool's version tags (git ls-remote) and labels (its
+    git-deps.labels.json), each read once per run."""
 
     def __init__(self, sources, env, cwd):
         self.sources = sources
         self.env = env
         self.cwd = cwd
         self.cache = {}
+        self.labels_cache = {}
 
     def of(self, tool, step):
         """{(X, Y, Z): tag name}; StepFailed (could not be checked) when the
@@ -429,6 +483,61 @@ class Tags:
                                  ["git", "ls-remote", "--tags",
                                   self.sources[tool]])
         return version, self.of(tool, step)[version]
+
+    def labels(self, tool, step):
+        """{tag: [label, ...]} of the tool's source: its git-deps.labels.json
+        at the root of its default branch, fetched with git into a
+        temporary repository. No such file (or no default branch) is no
+        labels; a file or branch that cannot be read is StepFailed (could not
+        be checked), naming the source."""
+        if tool not in self.labels_cache:
+            source = self.sources[tool]
+            work = tempfile.mkdtemp(prefix="labels-", dir=self.cwd)
+            try:
+                self.labels_cache[tool] = self._read_labels(tool, source,
+                                                            work, step)
+            finally:
+                shutil.rmtree(work, ignore_errors=True)
+        return self.labels_cache[tool]
+
+    def _read_labels(self, tool, source, work, step):
+        fetch = ["git", "fetch", "--quiet", "--depth", "1", source, "HEAD"]
+        run_git(["init", "--quiet"], work, self.env)
+        code, out = run_git(fetch[1:], work, self.env)
+        if code != 0:
+            head_code, head = run_git(["ls-remote", source, "HEAD"], work,
+                                      self.env)
+            if head_code == 0 and not head.strip():
+                return {}  # no default branch, so no labels file
+            raise StepFailed(step, tool, f"the labels of {source} could not be "
+                             "read: its default branch could not be fetched",
+                             fetch, out, unchecked=True)
+        _, listed = run_git(["ls-tree", "--name-only", "FETCH_HEAD", "--",
+                             LABELS_FILE], work, self.env)
+        if listed.strip() != LABELS_FILE:
+            return {}
+        show = ["git", "show", f"FETCH_HEAD:{LABELS_FILE}"]
+        code, text = run_git(show[1:], work, self.env)
+        try:
+            if code != 0:
+                raise ValueError("git show failed")
+            return parse_labels(text)
+        except ValueError as exc:
+            raise StepFailed(step, tool, f"{LABELS_FILE} of {source} cannot be "
+                             f"read: {exc}", show, text, unchecked=True)
+
+    def released(self, tool, step):
+        """The release an update installs: the newest version tag no defect
+        or eol label rules out. StepFailed when every one is ruled out."""
+        self.newest(tool, step)
+        tags = self.of(tool, step)
+        labels = self.labels(tool, step)
+        for version in sorted(tags, reverse=True):
+            if not ruling_labels(labels, tags[version]):
+                return version
+        raise StepFailed(step, tool, f"every release of {tool} is ruled out "
+                         f"by a label in {LABELS_FILE} of "
+                         f"{self.sources[tool]}: an update installs nothing")
 
 
 # ── One baseline ────────────────────────────────────────────────────────────
@@ -485,7 +594,7 @@ class Baseline:
         return {
             "git-cicd": ".vendored/pkg/git-cicd/git-cicd",
             "git-semver": ".vendored/pkg/git-semver/git-semver",
-            "git-deps": ".vendored/pkg/git-deps/git-deps",
+            "git-host": ".vendored/pkg/git-host/git-host",
         }[tool]
 
     def installed(self, tool):
@@ -580,7 +689,7 @@ class Baseline:
                  env={"VENDOR_CHECKOUT": str(checkout)})
         shutil.rmtree(checkout, ignore_errors=True)
 
-        for tool in ("git-semver", "git-cicd", "git-deps"):
+        for tool in TOOLS[1:]:
             if tool not in versions:
                 continue
             version = format_version(versions[tool][0])
@@ -679,18 +788,22 @@ class Baseline:
 
     def to_commit_under_test(self):
         """Step 3: the caller's tool at the commit under test, installed
-        through GIT_DEPS_OVERRIDES. (commits, override environment)."""
+        through GIT_DEPS_OVERRIDES, which git-vendored reads itself (nothing
+        else is installed for it). A tool the baseline does not have is
+        installed by name first, so `all` updates it. (commits, override
+        environment)."""
         tool, sha = self.ctx.tool, self.ctx.sha
         source = self.ctx.sources[tool]
         commits = []
         self.say(f"the caller is {tool}: install it at the commit under test "
                  f"{sha}")
-        if not self.installed("git-deps"):
-            self.say("install git-deps (the overrides are read through it)")
+        if not self.installed(tool):
+            self.say(f"{tool} is not in this baseline: add it first, "
+                     "installing its release by name")
             base = self.git("rev-parse", "HEAD").strip()
-            self.install([install_target(self.ctx.sources["git-deps"])],
-                         what="installing git-deps failed")
-            commits.append((base, self.commit("upgrade-check: install git-deps")))
+            self.install([install_target(source)],
+                         what=f"installing {tool} failed")
+            commits.append((base, self.commit(f"upgrade-check: install {tool}")))
         probe = self.home / "commit-under-test"
         self.run("git", ["git", "init", "--quiet", str(probe)], cwd=self.home)
         fetch = ["git", "fetch", "--quiet", "--depth", "1", source, sha]
@@ -730,27 +843,11 @@ class Baseline:
     # the proofs
 
     def expected(self, tool):
-        """The release a repository's update installs: what git-deps resolves
-        as latest when it is installed in the scratch repository (it rules
-        out labelled versions), else the newest version tag."""
-        gd = self.repo / self.tool_path("git-deps")
-        if gd.is_file():
-            command = self.python(self.tool_path("git-deps")) + [
-                "resolve", "--source", f"git:{self.ctx.sources[tool]}",
-                "--json"]
-            code, output = self.run("git-deps", command, check=False)
-            try:
-                answer = json.loads(output[output.index("{"):])
-            except ValueError:
-                answer = {}
-            version = parse_version(answer.get("version") or "")
-            if answer.get("status") == "ok" and version:
-                return version
-            raise StepFailed(self.step, "git-deps",
-                             f"git-deps could not resolve the latest {tool}",
-                             command, output,
-                             unchecked=answer.get("status") == "unknown")
-        return self.ctx.tags.newest(tool, self.step)
+        """The release a repository's update installs: the newest version
+        tag that no defect or eol label in the source's git-deps.labels.json
+        rules out, read by the check itself (never asked of a tool in the
+        scratch repository)."""
+        return self.ctx.tags.released(tool, self.step)
 
     def prove(self, commits, overrides=None):
         overrides = overrides or {}
@@ -758,6 +855,7 @@ class Baseline:
         self.prove_vendor_check(commits)
         self.prove_git_cicd(commits)
         self.prove_git_semver(commits)
+        self.prove_git_host(overrides)
         self.say("run .vendored/install all again: it changes nothing")
         self.install(["all"], what="a second .vendored/install all failed",
                      env=overrides)
@@ -882,6 +980,61 @@ class Baseline:
             "check-bump", "--no-fix", "--base", base, "--head", head,
             "--source-branch", branch, "--target-branch", "main"],
             what="git-semver check-bump failed")
+
+    def prove_git_host(self, overrides):
+        """git-host runs (--version exits 0; a version it prints is the
+        expected one unless it is the tool at the commit under test) and its
+        check, over a policy covering
+        the scratch repository by path, gathers every installed
+        git-host.requires.json through git and finds it valid. A path has no
+        host adapter, so no host is read and no token is needed: every fact
+        is unknown (exit 3), or there are none (exit 0)."""
+        if not self.installed("git-host"):
+            self.say("git-host is not in this baseline: no git-host proof")
+            return
+        host = self.python(self.tool_path("git-host"))
+        _, printed = self.run("git-host", host + ["--version"],
+                              what="git-host --version failed")
+        version = printed.strip().split()[-1] if printed.strip() else ""
+        if parse_version(version) is None:
+            # git-host 0.1.1 reads its version from a VERSION file beside the
+            # script, which its install.sh does not install: installed, it
+            # prints "unknown". The manifest proves the version; say so.
+            self.say(f"note: git-host --version printed {printed.strip()!r}, "
+                     "not a version (the installed version is proven by its "
+                     "manifest above)")
+        elif not (overrides and self.ctx.tool == "git-host"):
+            want = self.expected("git-host")
+            if parse_version(version) != want:
+                raise StepFailed(self.step, "git-host", "git-host --version "
+                                 f"printed {printed.strip()!r}, not the "
+                                 f"expected {format_version(want)}",
+                                 host + ["--version"], printed)
+        stating = sorted(
+            str(path.relative_to(self.repo))
+            for path in self.repo.glob(REQUIRES_GLOB)
+            if json_object(path.read_text()).get("requires"))
+        policy = self.home / "git-host.json"
+        policy.write_text(json.dumps({
+            "format": 1, "repositories": {"scratch": {"url": str(self.repo)}},
+            "requirements": [REQUIRES_GLOB], "policy": []}, indent=2) + "\n")
+        command = host + ["check", "--file", str(policy), "--json"]
+        code, output = self.run("git-host", command, check=False)
+        report = json_object(output[output.find("{"):] if "{" in output
+                             else None)
+        errors = [error for repo in report.get("repositories", [])
+                  if isinstance(repo, dict) for error in repo.get("errors", [])]
+        missing = [path for path in stating if path not in output]
+        if code not in (0, 3) or report.get("exit") != code or errors \
+                or missing:
+            why = f"it exited {code}" + "".join(
+                f"; it did not gather {path}" for path in missing)
+            raise StepFailed(self.step, "git-host", "git-host check did not "
+                             "find the installed requirement files valid "
+                             f"({why})", command, output)
+        self.say(f"git-host runs, and git-host check (no host read) finds "
+                 "the requirement files valid: "
+                 f"{', '.join(stating) or 'none installed'}")
 
 
 # ── The run ─────────────────────────────────────────────────────────────────
