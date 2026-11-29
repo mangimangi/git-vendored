@@ -188,7 +188,19 @@ What git-vendored needs of the place a repository using it is hosted is also sta
 python3 .vendored/remove my-vendor
 ```
 
-This uses the manifest to cleanly remove all vendor files, delete the manifest, and remove the config entry. A manifest is required — the command will error if none exists (re-install the vendor first to generate one).
+This uses the manifest to cleanly remove all vendor files (except a file another vendor's manifest also lists, which it keeps), delete the manifest, and remove the config entry. A manifest is required — the command will error if none exists (re-install the vendor first to generate one).
+
+Remove a vendor through a pull request from a branch named `chore/remove-<vendor>`:
+
+```bash
+git checkout -b chore/remove-my-vendor
+python3 .vendored/remove my-vendor
+git add -A
+git commit -m "chore: remove my-vendor"
+git push -u origin chore/remove-my-vendor   # then open the pull request
+```
+
+The vendor check (`.vendored/check`) reads the vendors registered at the pull request's base. A vendor registered there and not on the branch is a removal, and it passes only on `chore/remove-<vendor>` (or `chore/remove-<vendor>/...`; `chore/remove-git` does not excuse `git-deps`) and only when complete, as `.vendored/remove` leaves it: every file the vendor's manifest listed at the base is deleted (a file another vendor's manifest also lists stays, unchanged: `.vendored/remove` keeps it), its `.vendored/manifests/<vendor>.*` files are deleted and its config entry is gone. A file of that vendor modified instead of removed, anything the removal left, and a protected change to another vendor are violations on that branch; on any other branch the removal itself is. The repository's owner merges the pull request; nothing merges a removal by itself.
 
 ## Configuration
 

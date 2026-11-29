@@ -967,3 +967,356 @@ class TestJudgedByContent:
         _git(git_repo, "commit", "-q", "-am", "revert it")
         assert _run_main(monkeypatch, "--base", "main") == 0
         assert "No vendor file violations detected." in capsys.readouterr().out
+
+
+# ── Tests: a removal on chore/remove-<vendor> (gv-4842.3) ─────────────────
+
+REMOVE_SCRIPT = ROOT / "templates" / "remove"
+
+
+def _remove(repo, vendor):
+    """Run `.vendored/remove <vendor> --force` (templates/remove) in repo."""
+    import subprocess
+    result = subprocess.run(
+        [sys.executable, str(REMOVE_SCRIPT), vendor, "--force"],
+        cwd=str(repo), capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    return result.stdout
+
+
+def _write(repo, rel, content):
+    path = repo / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(content)
+
+
+@pytest.fixture
+def two_vendors(tmp_repo, monkeypatch):
+    """main with vendors tool and other (manifest-protected, one file shared
+    by both), then the branch chore/remove-tool checked out."""
+    monkeypatch.delenv("GITHUB_HEAD_REF", raising=False)
+    monkeypatch.delenv("GITHUB_BASE_REF", raising=False)
+    _git(tmp_repo, "init", "-q", "-b", "main")
+    for vendor in ("tool", "other"):
+        _write(tmp_repo, f".vendored/configs/{vendor}.json", json.dumps({
+            "_vendor": {"repo": f"o/{vendor}",
+                        "install_branch": f"chore/install-{vendor}"}}))
+        _write(tmp_repo, f".vendored/pkg/{vendor}/run", f"{vendor} v1\n")
+        _write(tmp_repo, f".vendored/manifests/{vendor}.files",
+               f".vendored/pkg/{vendor}/run\n.github/shared.yml\n")
+        _write(tmp_repo, f".vendored/manifests/{vendor}.version", "1.0.0\n")
+    _write(tmp_repo, ".vendored/pkg/tool/lib.py", "x = 1\n")
+    _write(tmp_repo, ".vendored/manifests/tool.files",
+           ".vendored/pkg/tool/run\n.vendored/pkg/tool/lib.py\n"
+           ".github/shared.yml\n")
+    _write(tmp_repo, ".vendored/manifests/tool.commit", "a" * 40 + "\n")
+    _write(tmp_repo, ".vendored/manifests/tool.registry",
+           json.dumps({"repo": "o/tool", "install_branch": "chore/install-tool"}))
+    _write(tmp_repo, ".github/shared.yml", "shared: 1\n")
+    _write(tmp_repo, "README.md", "hi\n")
+    _git(tmp_repo, "add", "-A")
+    _git(tmp_repo, "commit", "-q", "-m", "base")
+    _git(tmp_repo, "checkout", "-q", "-b", "chore/remove-tool")
+    return tmp_repo
+
+
+def _commit_removal(repo, vendor="tool"):
+    out = _remove(repo, vendor)
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-q", "-m", f"remove {vendor}")
+    return out
+
+
+class TestRemovalBranch:
+    def test_full_removal_on_removal_branch_passes(
+            self, two_vendors, monkeypatch, capsys):
+        _commit_removal(two_vendors)
+        assert not (two_vendors / ".vendored/configs/tool.json").exists()
+        assert (two_vendors / ".github/shared.yml").exists()
+        assert _run_main(monkeypatch, "--base", "main") == 0
+        assert "No vendor file violations detected." in capsys.readouterr().out
+
+    def test_removal_branch_with_a_suffix_passes(
+            self, two_vendors, monkeypatch, capsys):
+        _commit_removal(two_vendors)
+        monkeypatch.setenv("GITHUB_HEAD_REF", "chore/remove-tool/cleanup")
+        assert _run_main(monkeypatch, "--base", "main") == 0
+
+    def test_removal_branch_read_from_ci_variable(
+            self, two_vendors, monkeypatch, capsys):
+        _git(two_vendors, "checkout", "-q", "-b", "ci-checkout")
+        _commit_removal(two_vendors)
+        monkeypatch.setenv("CICD_SOURCE_BRANCH", "chore/remove-tool")
+        assert _run_main(monkeypatch, "--base", "main") == 0
+
+    @pytest.mark.parametrize("branch", [
+        "feature",
+        "chore/install-tool",       # its install branch excuses no removal
+        "chore/install-vendors",
+        "chore/remove-other",       # another vendor's removal branch
+        "chore/remove-to",          # a prefix of the vendor's name
+        "chore/remove-toolbox",     # the vendor's name as a prefix
+    ])
+    def test_same_removal_on_another_branch_fails(
+            self, two_vendors, monkeypatch, capsys, branch):
+        _git(two_vendors, "checkout", "-q", "-b", branch)
+        _commit_removal(two_vendors)
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        out = capsys.readouterr().out
+        assert "::error::Protected vendor files were modified!" in out
+        assert "  tool:\n" in out
+        for rel in (".vendored/pkg/tool/run", ".vendored/pkg/tool/lib.py",
+                    ".vendored/manifests/tool.files",
+                    ".vendored/manifests/tool.version",
+                    ".vendored/manifests/tool.commit",
+                    ".vendored/configs/tool.json"):
+            assert f"    - {rel}\n" in out
+        assert "other:" not in out
+        assert ("To remove tool, commit what `.vendored/remove tool` leaves "
+                "on a branch named chore/remove-tool.") in out
+
+    def test_config_only_removal_on_another_branch_fails(
+            self, two_vendors, monkeypatch, capsys):
+        """Unregistering the vendor is itself the change another branch may
+        not make, even with every file left in place."""
+        _git(two_vendors, "checkout", "-q", "-b", "feature")
+        _git(two_vendors, "rm", "-q", ".vendored/configs/tool.json",
+             ".vendored/manifests/tool.registry")
+        _git(two_vendors, "commit", "-q", "-m", "unregister")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        assert "    - .vendored/configs/tool.json\n" in capsys.readouterr().out
+
+    def test_partial_removal_names_what_is_left(
+            self, two_vendors, monkeypatch, capsys):
+        _remove(two_vendors, "tool")
+        _git(two_vendors, "checkout", "main", "--",
+             ".vendored/pkg/tool/lib.py", ".vendored/manifests/tool.version")
+        _git(two_vendors, "add", "-A")
+        _git(two_vendors, "commit", "-q", "-m", "remove most of tool")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        out = capsys.readouterr().out
+        assert "::error::Protected vendor files were modified!" in out
+        assert "  tool:\n" in out
+        assert "    - .vendored/pkg/tool/lib.py (not removed)\n" in out
+        assert "    - .vendored/manifests/tool.version (not removed)\n" in out
+        assert ".vendored/pkg/tool/run" not in out
+        assert "other:" not in out
+
+    def test_unregistered_config_left_is_named(
+            self, two_vendors, monkeypatch, capsys):
+        """A config file left without its registry: the vendor is gone from
+        the head, but its config entry is not."""
+        _remove(two_vendors, "tool")
+        _write(two_vendors, ".vendored/configs/tool.json", "{}\n")
+        _git(two_vendors, "add", "-A")
+        _git(two_vendors, "commit", "-q", "-m", "remove tool, keep its config")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        assert ("    - .vendored/configs/tool.json (not removed)\n"
+                in capsys.readouterr().out)
+
+    def test_modified_protected_file_fails(
+            self, two_vendors, monkeypatch, capsys):
+        _remove(two_vendors, "tool")
+        _write(two_vendors, ".vendored/pkg/tool/run", "tool v2\n")
+        _git(two_vendors, "add", "-A")
+        _git(two_vendors, "commit", "-q", "-m", "remove tool but edit run")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        out = capsys.readouterr().out
+        assert "::error::Protected vendor files were modified!" in out
+        assert "  tool:\n    - .vendored/pkg/tool/run\n" in out
+        assert "run (not removed)" not in out
+
+    def test_protected_change_to_another_vendor_fails(
+            self, two_vendors, monkeypatch, capsys):
+        _remove(two_vendors, "tool")
+        _write(two_vendors, ".vendored/pkg/other/run", "other v2\n")
+        _git(two_vendors, "add", "-A")
+        _git(two_vendors, "commit", "-q", "-m", "remove tool, edit other")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        out = capsys.readouterr().out
+        assert "::error::Protected vendor files were modified!" in out
+        assert "  other:\n    - .vendored/pkg/other/run\n" in out
+        assert "  tool:" not in out
+        assert "To update them, use the install-vendored workflow instead." in out
+        assert "To remove" not in out
+
+    def test_shared_file_left_unchanged_passes(
+            self, two_vendors, monkeypatch, capsys):
+        out = _commit_removal(two_vendors)
+        assert "Kept (another vendor's manifest lists them):" in out
+        assert (two_vendors / ".github/shared.yml").read_text() == "shared: 1\n"
+        assert _run_main(monkeypatch, "--base", "main") == 0
+
+    def test_shared_file_changed_fails(self, two_vendors, monkeypatch, capsys):
+        _remove(two_vendors, "tool")
+        _write(two_vendors, ".github/shared.yml", "shared: 2\n")
+        _git(two_vendors, "add", "-A")
+        _git(two_vendors, "commit", "-q", "-m", "remove tool, edit shared")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        out = capsys.readouterr().out
+        assert "  tool:\n    - .github/shared.yml\n" in out
+        assert "  other:\n    - .github/shared.yml\n" in out
+
+    def test_shared_file_deleted_fails_for_the_other_vendor(
+            self, two_vendors, monkeypatch, capsys):
+        _remove(two_vendors, "tool")
+        (two_vendors / ".github/shared.yml").unlink()
+        _git(two_vendors, "add", "-A")
+        _git(two_vendors, "commit", "-q", "-m", "remove tool and shared")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        out = capsys.readouterr().out
+        assert "  other:\n    - .github/shared.yml\n" in out
+        assert "  tool:" not in out
+
+    def test_registered_vendor_whose_manifest_was_deleted_fails(
+            self, two_vendors, monkeypatch, capsys):
+        """Keeping the config while deleting the manifest does not make the
+        vendor's files unprotected: the base's manifest still counts."""
+        _remove(two_vendors, "tool")
+        _git(two_vendors, "checkout", "main", "--",
+             ".vendored/configs/tool.json")
+        _git(two_vendors, "add", "-A")
+        _git(two_vendors, "commit", "-q", "-m", "remove tool, keep config")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        out = capsys.readouterr().out
+        assert "  tool:\n" in out
+        assert "    - .vendored/pkg/tool/run\n" in out
+        assert "    - .vendored/manifests/tool.files\n" in out
+
+    def test_removing_the_only_vendor_is_still_checked(
+            self, git_repo, monkeypatch, capsys):
+        """With no vendor left at the head the check still reads the base."""
+        _remove(git_repo, "tool")
+        _git(git_repo, "add", "-A")
+        _git(git_repo, "commit", "-q", "-m", "remove tool")
+        assert not list((git_repo / ".vendored/configs").glob("*.json"))
+        assert not (git_repo / ".vendored/config.json").exists()
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        assert "  tool:\n" in capsys.readouterr().out
+        _git(git_repo, "branch", "-q", "-m", "chore/remove-tool")
+        assert _run_main(monkeypatch, "--base", "main") == 0
+
+    def test_staged_removal_is_checked_against_head(
+            self, two_vendors, monkeypatch, capsys):
+        _remove(two_vendors, "tool")
+        _git(two_vendors, "add", "-A")
+        assert _run_main(monkeypatch, "--staged") == 0
+        assert "No vendor file violations detected." in capsys.readouterr().out
+        _git(two_vendors, "branch", "-q", "-m", "feature")
+        assert _run_main(monkeypatch, "--staged") == 1
+        assert "    - .vendored/configs/tool.json\n" in capsys.readouterr().out
+
+    def test_uncommitted_removal_is_not_read(
+            self, two_vendors, monkeypatch, capsys):
+        """Only commits are read: a removal still in the working tree leaves
+        every file at HEAD, so on the removal branch it is named as left."""
+        _remove(two_vendors, "tool")
+        (two_vendors / "README.md").write_text("changed\n")
+        _git(two_vendors, "commit", "-q", "-m", "readme", "README.md")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        out = capsys.readouterr().out
+        assert "    - .vendored/pkg/tool/run (not removed)\n" in out
+        assert "    - .vendored/configs/tool.json (not removed)\n" in out
+
+
+@pytest.fixture
+def legacy_repo(tmp_repo, monkeypatch):
+    """main with tool and other in config.json (no configs/ dir)."""
+    monkeypatch.delenv("GITHUB_HEAD_REF", raising=False)
+    monkeypatch.delenv("GITHUB_BASE_REF", raising=False)
+    _git(tmp_repo, "init", "-q", "-b", "main")
+    _write(tmp_repo, ".vendored/config.json", json.dumps({"vendors": {
+        "tool": {"repo": "o/tool", "install_branch": "chore/install-tool",
+                 "allowed": [".vendored/config.json"]},
+        "other": {"repo": "o/other", "install_branch": "chore/install-other"},
+    }}, indent=2) + "\n")
+    _write(tmp_repo, ".vendored/pkg/tool/run", "v1\n")
+    _write(tmp_repo, ".vendored/manifests/tool.files", ".vendored/pkg/tool/run\n")
+    _write(tmp_repo, ".vendored/manifests/tool.version", "1.0.0\n")
+    _git(tmp_repo, "add", "-A")
+    _git(tmp_repo, "commit", "-q", "-m", "base")
+    _git(tmp_repo, "checkout", "-q", "-b", "chore/remove-tool")
+    return tmp_repo
+
+
+class TestLegacyConfigRemoval:
+    def test_legacy_removal_on_removal_branch_passes(
+            self, legacy_repo, monkeypatch, capsys):
+        _commit_removal(legacy_repo)
+        config = json.loads((legacy_repo / ".vendored/config.json").read_text())
+        assert list(config["vendors"]) == ["other"]
+        assert _run_main(monkeypatch, "--base", "main") == 0
+
+    def test_legacy_removal_on_another_branch_names_config_json(
+            self, legacy_repo, monkeypatch, capsys):
+        """config.json is the vendor's config entry even though the vendor
+        allowed edits to it."""
+        _git(legacy_repo, "checkout", "-q", "-b", "feature")
+        _commit_removal(legacy_repo)
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        out = capsys.readouterr().out
+        assert "    - .vendored/config.json\n" in out
+        assert "    - .vendored/pkg/tool/run\n" in out
+
+    def test_stale_legacy_entry_is_named(self, legacy_repo, monkeypatch, capsys):
+        """Moved to configs/ without tool, config.json still listing it."""
+        _remove(legacy_repo, "tool")
+        _git(legacy_repo, "checkout", "main", "--", ".vendored/config.json")
+        _write(legacy_repo, ".vendored/configs/other.json",
+               json.dumps({"_vendor": {"repo": "o/other"}}))
+        _git(legacy_repo, "add", "-A")
+        _git(legacy_repo, "commit", "-q", "-m", "migrate, drop tool")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        assert ("    - .vendored/config.json (not removed)\n"
+                in capsys.readouterr().out)
+
+
+class TestRemovalBranchName:
+    @pytest.mark.parametrize("branch,vendor,expected", [
+        ("chore/remove-git-deps", "git-deps", True),
+        ("chore/remove-git-deps/x", "git-deps", True),
+        ("chore/remove-git", "git-deps", False),
+        ("chore/remove-git-deps-old", "git-deps", False),
+        ("chore/remove-git-deps", "git", False),
+        ("", "git", False),
+    ])
+    def test_is_removal_branch(self, branch, vendor, expected):
+        assert check.is_removal_branch(branch, vendor) is expected
+
+    def test_check_and_remove_agree_on_the_branch(self):
+        loader = importlib.machinery.SourceFileLoader(
+            "vendored_remove_for_check", str(REMOVE_SCRIPT))
+        spec = importlib.util.spec_from_file_location(
+            "vendored_remove_for_check", str(REMOVE_SCRIPT), loader=loader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        assert module.REMOVE_BRANCH_PREFIX == check.REMOVE_BRANCH_PREFIX
+
+
+class TestReadAtRef:
+    def test_get_protected_files_reads_a_manifest_at_a_ref(self, git_repo):
+        _git(git_repo, "rm", "-q", "-r", ".vendored/manifests")
+        _git(git_repo, "commit", "-q", "-m", "drop manifests")
+        assert check.get_protected_files("tool", {}) == []
+        assert check.get_protected_files("tool", {}, "main") == [
+            ".vendored/pkg/tool/run", ".vendored/pkg/tool/settings.json",
+            ".vendored/manifests/tool.files",
+            ".vendored/manifests/tool.version",
+            ".vendored/manifests/tool.commit"]
+
+    def test_read_config_at_an_unknown_ref_is_none(self, git_repo):
+        assert check.read_config(ref="no-such-ref") is None
+
+    def test_no_config_here_or_at_the_base_exits_clean(
+            self, tmp_repo, monkeypatch, capsys):
+        assert _run_main(monkeypatch, "--base", "main") == 0
+        assert capsys.readouterr().out == "Config not found: .vendored/config.json\n"
+
+
+class TestDoubleStarNamedFile:
+    def test_named_file_matches_nested_basename(self):
+        """Two ** in a pattern: the whole-path match fails, the basename
+        after the first prefix matches the last suffix."""
+        assert check.matches_any_pattern(".vendored/a/b.py",
+                                         [".vendored/**/x/**/b.py"])
