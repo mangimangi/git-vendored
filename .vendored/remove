@@ -1,27 +1,193 @@
 #!/usr/bin/env python3
 """Vendor removal command.
 
-Removes a vendored tool by deleting its files and config entry.
+Removes a vendored tool by deleting its files and config entry. Commit
+the result on a branch named chore/remove-<vendor>, where .vendored/check
+accepts a complete removal, and open a pull request the repository's
+owner merges; --pr does that itself.
 
 Requires a manifest at .vendored/manifests/<vendor>.files for exact file
 tracking. Errors if no manifest exists — pattern-based removal is too risky.
 
 Usage:
-    python3 .vendored/remove <vendor> [--force]
+    python3 .vendored/remove <vendor> [--force] [--pr]
 
 Options:
     --force     Skip confirmation prompt (for CI use)
+    --pr        Propose the removal (implies --force): from the current
+                commit, create the branch chore/remove-<vendor>, commit
+                exactly the removal there, push it to origin and open a
+                pull request into the branch the command started from, then
+                print its URL and check the starting branch out again.
+                Auto-merge is never requested, whatever the vendor's
+                `automerge` says: the repository's owner merges a removal.
+                Refused, with nothing changed, when the working tree is not
+                clean, HEAD is not on a branch, the branch already exists
+                (locally or on origin), no write token is set, or
+                GIT_DEPS_OVERRIDES is set. If the push or the pull request
+                call fails, the starting branch is checked out again with
+                the working tree as it was, and the failure is printed.
+
+Environment (--pr):
+    CICD_WRITE_TOKEN - Required: pushes the branch (an http.extraHeader
+                       through GIT_CONFIG_*, never in argv, output or
+                       .git/config) and opens the pull request (GH_TOKEN for
+                       gh), so that its checks run. As .vendored/install --pr.
+    VENDOR_PAT       - Deprecated: read when CICD_WRITE_TOKEN is unset.
 """
 
 import argparse
+import base64
 import json
 import os
+import subprocess
 import sys
 
 
 CONFIG_PATH = ".vendored/config.json"
 CONFIGS_DIR = ".vendored/configs"
 MANIFESTS_DIR = ".vendored/manifests"
+
+# The branch on which .vendored/check accepts a vendor's removal is
+# chore/remove-<vendor>. Keep in sync with templates/check.
+REMOVE_BRANCH_PREFIX = "chore/remove-"
+
+
+# ── Shared with templates/install ─────────────────────────────────────────
+#
+# Both scripts are copied into a consumer's .vendored/ on their own, so
+# neither imports the other at run time. The definitions in this block are
+# copies of templates/install's, byte for byte: tests/test_remove_pr.py
+# (TestSharedWithInstall) fails when one drifts. Change them there and here
+# together.
+
+WRITE_TOKEN_ENV = "CICD_WRITE_TOKEN"
+LEGACY_TOKEN_ENV = "VENDOR_PAT"
+OVERRIDES_ENV = "GIT_DEPS_OVERRIDES"
+WORKFLOWS_DIR = ".github/workflows/"
+
+def write_token():
+    """Token that may propose changes: CICD_WRITE_TOKEN, else VENDOR_PAT."""
+    return (os.environ.get(WRITE_TOKEN_ENV, "")
+            or os.environ.get(LEGACY_TOKEN_ENV, ""))
+
+
+def overrides_set():
+    """True when GIT_DEPS_OVERRIDES has a value (empty is no value)."""
+    return bool(os.environ.get(OVERRIDES_ENV, "").strip())
+
+
+def staged_workflow_files():
+    """Return the staged paths under .github/workflows/ (written or removed)."""
+    result = subprocess.run(
+        ["git", "diff", "--cached", "--name-only", "--no-renames", "--",
+         WORKFLOWS_DIR],
+        capture_output=True, text=True,
+    )
+    out = result.stdout if isinstance(result.stdout, str) else ""
+    return sorted(line.strip() for line in out.splitlines() if line.strip())
+
+
+def unstage_workflow_files():
+    """Unstage .github/workflows/ (the files stay on disk)."""
+    subprocess.run(
+        ["git", "reset", "HEAD", "--", WORKFLOWS_DIR],
+        capture_output=True,
+    )
+
+
+def _auth_env(env, url, header=None):
+    """Add an http extra header for `url` to `env` through GIT_CONFIG_*.
+
+    `http.extraHeader` is multi-valued and git sends every value that
+    applies, so a header inherited from the working repository's local
+    config (actions/checkout leaves one for github.com there) or from the
+    caller's GIT_CONFIG_* would be sent next to, or instead of, the
+    installer's own. An empty value resets the list: it is added first,
+    under the exact URL (the most specific match there is, and read after
+    every config file), then `header` when given. The caller's
+    GIT_CONFIG_PARAMETERS (the `-c` of a parent git) is read after
+    GIT_CONFIG_COUNT and would come after the reset, so it is dropped.
+    The header never goes in argv, a URL or a config file.
+    """
+    env.pop("GIT_CONFIG_PARAMETERS", None)
+    # Appended after any GIT_CONFIG_* entries already in the environment.
+    try:
+        n = int(env.get("GIT_CONFIG_COUNT", "0"))
+    except ValueError:
+        n = 0
+    key = f"http.{url}.extraHeader" if url else "http.extraHeader"
+    values = [""] + ([header] if header else [])
+    for i, value in enumerate(values):
+        env[f"GIT_CONFIG_KEY_{n + i}"] = key
+        env[f"GIT_CONFIG_VALUE_{n + i}"] = value
+    env["GIT_CONFIG_COUNT"] = str(n + len(values))
+    return env
+
+
+def _auth_header(token):
+    """The HTTP header value git sends to authenticate with `token`."""
+    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+    return f"AUTHORIZATION: basic {basic}"
+
+
+def _scrub(text, token):
+    """Remove a token (and its header form) from text that is printed."""
+    text = (text or "").strip()
+    if token:
+        for secret in (token, _auth_header(token).split()[-1]):
+            text = text.replace(secret, "***")
+    return text
+
+
+def _push_url():
+    """origin's push URL, or github.com's root when it cannot be read."""
+    result = subprocess.run(
+        ["git", "remote", "get-url", "--push", "origin"],
+        capture_output=True, text=True,
+    )
+    url = (result.stdout or "").strip() if result.returncode == 0 else ""
+    return url or "https://github.com/"
+
+
+def push_branch(branch, token=None):
+    """Push `branch` to origin, with `token` when given.
+
+    --force-with-lease: install branches are ephemeral automation
+    artifacts; a stale remote ref from a prior run must not block the push.
+    (.vendored/remove --pr pushes only a branch origin does not have.)
+
+    With a token (the write token), it is passed as an http.extraHeader for
+    origin's push URL through GIT_CONFIG_* (see _auth_env): never in argv,
+    never printed, never written to .git/config. actions/checkout persists
+    its own GITHUB_TOKEN header in the local config, so the headers are reset
+    first and git sends the token's header alone. Without a token, git
+    pushes with what the checkout configured.
+    """
+    env = None
+    if token:
+        env = _auth_env(os.environ.copy(), _push_url(), _auth_header(token))
+    return subprocess.run(
+        ["git", "push", "--force-with-lease", "-u", "origin", branch],
+        capture_output=True, text=True, env=env,
+    )
+
+
+def _gh_env(token):
+    """The environment gh runs in: GH_TOKEN set to `token` when given."""
+    env = os.environ.copy()
+    if token:
+        env["GH_TOKEN"] = token
+    return env
+
+
+def open_pull_request(title, body, head, base, env):
+    """Open a pull request of `head` into `base` with gh (the host act)."""
+    return subprocess.run(
+        ["gh", "pr", "create", "--title", title, "--body", body,
+         "--head", head, "--base", base],
+        capture_output=True, text=True, env=env,
+    )
 
 
 def _read_registry(vendor_name):
@@ -149,10 +315,22 @@ def check_reverse_deps(vendor_name):
     return dependents
 
 
+def get_shared_files(vendor_name):
+    """Files another vendor's manifest (.vendored/manifests/*.files) lists."""
+    shared = set()
+    if not os.path.isdir(MANIFESTS_DIR):
+        return shared
+    for filename in os.listdir(MANIFESTS_DIR):
+        if filename.endswith(".files") and filename[:-6] != vendor_name:
+            shared.update(read_manifest(filename[:-6]))
+    return shared
+
+
 def get_files_to_remove(vendor_name):
     """Determine which files to remove for a vendor.
 
-    Requires a manifest. Returns list of files to delete.
+    Requires a manifest. Returns list of files to delete: a file another
+    vendor's manifest lists too is kept (see get_shared_files).
     Exits with error if no manifest exists.
     """
     manifest_files = read_manifest(vendor_name)
@@ -172,7 +350,9 @@ def get_files_to_remove(vendor_name):
         os.path.join(MANIFESTS_DIR, f"{vendor_name}.schema"),
         os.path.join(MANIFESTS_DIR, f"{vendor_name}.registry"),
     ]
-    return manifest_files + [f for f in extra if os.path.isfile(f)]
+    shared = get_shared_files(vendor_name)
+    return ([f for f in manifest_files if f not in shared]
+            + [f for f in extra if os.path.isfile(f)])
 
 
 def remove_files(files):
@@ -200,6 +380,248 @@ def cleanup_empty_dirs(files):
             os.rmdir(d)
 
 
+# ── --pr: propose the removal ─────────────────────────────────────────────
+
+# The commit's author when the repository has no user.email configured (as
+# in a CI checkout): the identity .vendored/install --pr commits with.
+BOT_NAME = "github-actions[bot]"
+BOT_EMAIL = "github-actions[bot]@users.noreply.github.com"
+
+
+def _git(*args, env=None):
+    return subprocess.run(["git", *args], capture_output=True, text=True,
+                          env=env)
+
+
+def _refuse(message, *more):
+    """Refuse --pr before anything changed."""
+    print(f"::error::{message}")
+    for line in more:
+        print(line)
+    print("Nothing was changed.")
+    sys.exit(1)
+
+
+def origin_has_branch(branch, token):
+    """True or False: origin has `branch`; None when origin cannot be read.
+
+    Read with the write token's header (see _auth_env) for origin's URL,
+    as the push sends it.
+    """
+    result = _git("remote", "get-url", "origin")
+    url = result.stdout.strip() if result.returncode == 0 else ""
+    if not url:
+        return None
+    env = _auth_env(os.environ.copy(), url, _auth_header(token))
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    result = _git("ls-remote", "--exit-code", "--heads", "origin",
+                  f"refs/heads/{branch}", env=env)
+    if result.returncode == 0:
+        return True
+    if result.returncode == 2:
+        return False
+    return None
+
+
+def prepare_pr(vendor):
+    """Check that --pr may run, before anything changes.
+
+    Returns (starting branch, removal branch, write token); exits, nothing
+    changed, when an override is set, there is no write token, the working
+    tree is not clean, HEAD is not on a branch, or the removal branch
+    exists already (here or on origin).
+    """
+    branch = f"{REMOVE_BRANCH_PREFIX}{vendor}"
+    if overrides_set():
+        _refuse(f"--pr is refused while {OVERRIDES_ENV} is set: an override "
+                "is for a test workspace, and nothing made under one is "
+                "proposed in a pull request.",
+                f"Unset {OVERRIDES_ENV} to open a pull request.")
+    token = write_token()
+    if not token:
+        _refuse(f"--pr needs a write token: set {WRITE_TOKEN_ENV} (a token "
+                "that may push branches, open pull requests and write "
+                "workflow files), so that the pull request's checks run.",
+                f"In a git-cicd job, declare {WRITE_TOKEN_ENV} in its "
+                "\"secrets\" so the job is given it.")
+    status = _git("status", "--porcelain")
+    if status.returncode != 0:
+        _refuse("--pr cannot read the working tree's status: "
+                f"{status.stderr.strip()}")
+    if status.stdout.strip():
+        _refuse("--pr needs a clean working tree: commit or stash these "
+                "changes first.", status.stdout.rstrip())
+    start = _git("symbolic-ref", "--quiet", "--short", "HEAD").stdout.strip()
+    if not start:
+        _refuse("--pr needs a checked-out branch (HEAD is detached): the "
+                "pull request goes into the branch the command starts from.")
+    if _git("rev-parse", "--verify", "--quiet",
+            f"refs/heads/{branch}").returncode == 0:
+        _refuse(f"The branch {branch} exists already in this repository.",
+                f"Delete it (git branch -D {branch}) or open its pull "
+                "request by hand.")
+    on_origin = origin_has_branch(branch, token)
+    if on_origin is None:
+        _refuse(f"--pr cannot read origin to see whether {branch} exists "
+                "there.")
+    if on_origin:
+        _refuse(f"The branch {branch} exists already on origin: a removal "
+                "of this vendor is proposed there.",
+                "Merge or close its pull request, delete the branch, then "
+                "run this again.")
+    return start, branch, token
+
+
+def _read_text(path):
+    try:
+        with open(path) as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def recorded(vendor):
+    """(version, commit) of the vendor as its manifests record them."""
+    return (_read_text(os.path.join(MANIFESTS_DIR, f"{vendor}.version"))
+            or "unknown",
+            _read_text(os.path.join(MANIFESTS_DIR, f"{vendor}.commit"))
+            or "unknown")
+
+
+def removal_body(vendor, branch, version, commit, count, kept):
+    lines = [
+        f"Removes the vendor **{vendor}** "
+        f"(`.vendored/remove {vendor} --pr`).",
+        "",
+        f"**Version:** `{version}` (commit `{commit}`), as recorded in "
+        f"`{MANIFESTS_DIR}/`",
+        f"**Files removed:** {count}",
+    ]
+    if kept:
+        lines.append(f"**Kept** (another vendor's manifest lists them): "
+                     + ", ".join(f"`{path}`" for path in kept))
+    lines += [
+        "",
+        f"The vendor check (`.vendored/check`) accepts this removal on this "
+        f"branch, `{branch}`: it is exactly what `.vendored/remove {vendor}` "
+        "leaves.",
+        "",
+        "Auto-merge was not requested: the repository's owner merges a "
+        "removal.",
+    ]
+    return "\n".join(lines)
+
+
+def removal_workflow_note(vendor, paths):
+    """PR body section listing workflow files left out, and how to add them."""
+    lines = [
+        "",
+        "",
+        "### Workflow files not included",
+        "",
+        "This branch was pushed with a token that may not write workflow "
+        "files, so these changes were left out:",
+        "",
+    ]
+    lines += [f"- `{path}`" for path in paths]
+    lines += ["", "Until they are, the removal is partial and the vendor "
+              "check fails on this branch. To add them, on this branch, "
+              "with a token that may write workflow files:", "",
+              "- `git rm " + " ".join(paths) + "`, commit and push", "",
+              f"Set a `{WRITE_TOKEN_ENV}` secret with workflow write "
+              "permission, declared by the job that runs the removal, to "
+              f"carry them in future removal PRs of {vendor}."]
+    return "\n".join(lines)
+
+
+def _restore(start, branch):
+    """Check the starting branch out again, as it was; drop the branch."""
+    _git("checkout", "-q", "-f", start)
+    _git("branch", "-q", "-D", branch)
+
+
+def _fail_and_restore(start, branch, *lines):
+    for line in lines:
+        print(line)
+    _restore(start, branch)
+    print(f"Checked out {start} again, as it was before the command; the "
+          f"local branch {branch} was deleted.")
+    sys.exit(1)
+
+
+def _commit_or_fail(result, start, branch):
+    if result.returncode != 0:
+        _fail_and_restore(start, branch,
+                           "::error::Could not commit the removal: "
+                           f"{(result.stdout + result.stderr).strip()}")
+
+
+def propose_removal(vendor, start, branch, token, version, commit, count,
+                    kept):
+    """Commit the removal on `branch`, push it, open its pull request.
+
+    The removal is already in the working tree. Returns the pull request's
+    URL, with `start` checked out again; on a failure after the branch was
+    made, `start` is checked out again as it was, and it exits non-zero.
+    """
+    identity = []
+    if not _git("config", "user.email").stdout.strip():
+        identity = ["-c", f"user.name={BOT_NAME}",
+                    "-c", f"user.email={BOT_EMAIL}"]
+    title = f"chore: remove {vendor}"
+
+    def _commit():
+        # Skip git hooks, as .vendored/install --pr does: this script is
+        # the authorized mechanism for changing vendor files.
+        return _git(*identity, "commit", "-q", "--no-verify", "-m", title)
+
+    if _git("checkout", "-q", "-b", branch).returncode != 0:
+        _fail_and_restore(start, branch,
+                           f"::error::Could not create the branch {branch}.")
+    _git("add", "-A")
+    workflow_files = staged_workflow_files()
+    _commit_or_fail(_commit(), start, branch)
+    left_out = []
+    push_result = push_branch(branch, token)
+    if (push_result.returncode != 0 and workflow_files
+            and "workflow" in (push_result.stderr or "").lower()):
+        # The write token may not write workflow files: leave them out and
+        # push the rest, as .vendored/install --pr does.
+        print("Push with workflow files was refused (the token may not "
+              "write workflows); retrying without them")
+        _git("reset", "-q", "--soft", "HEAD~1")
+        unstage_workflow_files()
+        # The commit still holds the vendor's manifests, so it is never
+        # empty.
+        left_out = workflow_files
+        _commit_or_fail(_commit(), start, branch)
+        push_result = push_branch(branch, token)
+    if push_result.returncode != 0:
+        _fail_and_restore(
+            start, branch,
+            f"git push failed (exit {push_result.returncode}):",
+            f"  stdout: {_scrub(push_result.stdout, token)}",
+            f"  stderr: {_scrub(push_result.stderr, token)}")
+
+    body = removal_body(vendor, branch, version, commit, count, kept)
+    if left_out:
+        body += removal_workflow_note(vendor, left_out)
+    pr_result = open_pull_request(title, body, branch, start, _gh_env(token))
+    if pr_result.returncode != 0:
+        output = (pr_result.stdout or "") + (pr_result.stderr or "")
+        _fail_and_restore(
+            start, branch,
+            f"Failed to create PR: {_scrub(output, token)}",
+            f"The branch {branch} was pushed to origin but has no pull "
+            "request. Open it by hand:",
+            f"  gh pr create --head {branch} --base {start} --fill")
+    # Auto-merge is never requested: the owner merges a removal. Back on
+    # the starting branch, as it was (-f: a workflow file left out of the
+    # commit is deleted in the working tree only).
+    _git("checkout", "-q", "-f", start)
+    return pr_result.stdout.strip()
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Remove a vendored tool"
@@ -209,7 +631,14 @@ def main():
         "--force", action="store_true",
         help="Skip confirmation prompt"
     )
+    parser.add_argument(
+        "--pr", action="store_true",
+        help="Commit the removal on chore/remove-<vendor>, push it and open "
+             "a pull request into the current branch (implies --force)"
+    )
     args = parser.parse_args()
+    if args.pr:
+        args.force = True
 
     config = load_config()
     vendors = config.get("vendors", {})
@@ -241,11 +670,19 @@ def main():
                 sys.exit(0)
 
     files = get_files_to_remove(args.vendor)
+    if args.pr:
+        start, branch, token = prepare_pr(args.vendor)
+        version, commit = recorded(args.vendor)
 
     print(f"Files to remove for '{args.vendor}':")
     for f in files:
         exists = os.path.isfile(f)
         print(f"  {'  ' if exists else '? '}{f}")
+    kept = sorted(set(read_manifest(args.vendor)) & get_shared_files(args.vendor))
+    if kept:
+        print("Kept (another vendor's manifest lists them):")
+        for f in kept:
+            print(f"    {f}")
 
     if not args.force:
         try:
@@ -265,6 +702,17 @@ def main():
     save_config(config, removed=[args.vendor])
 
     print(f"\nRemoved vendor: {args.vendor} ({removed} files deleted)")
+    if args.pr:
+        url = propose_removal(args.vendor, start, branch, token, version,
+                              commit, removed, kept)
+        print(f"Created PR: {url}")
+        print(f"The removal is committed on {branch} and proposed into "
+              f"{start}; auto-merge was not requested: the repository's "
+              f"owner merges it. Checked out {start} again.")
+        return
+    print(f"Commit this on a branch named {REMOVE_BRANCH_PREFIX}{args.vendor}: "
+          f"the vendor check accepts the removal there.")
+    print("The change goes in a pull request the repository's owner merges.")
 
 
 if __name__ == "__main__":
