@@ -1,0 +1,21 @@
+{
+  "tools": {
+    "git-vendored": {"source": "https://github.com/mangimangi/git-vendored"},
+    "git-semver": {"source": "https://github.com/mangimangi/git-semver"},
+    "git-cicd": {"source": "https://github.com/mangimangi/git-cicd"},
+    "git-deps": {"source": "https://github.com/mangimangi/git-deps"}
+  },
+  "baselines": {
+    "released": {
+      "git-vendored": "latest",
+      "git-semver": "latest",
+      "git-cicd": "latest",
+      "git-deps": "latest"
+    },
+    "consumers-2026-11": {
+      "git-vendored": "0.0.31",
+      "git-semver": "0.1.1",
+      "git-cicd": "0.1.0"
+    }
+  }
+}
