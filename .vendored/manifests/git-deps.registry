@@ -1,0 +1,10 @@
+{
+  "repo": "mangimangi/git-deps",
+  "install_branch": "chore/install-git-deps",
+  "protected": [
+    ".vendored/pkg/git-deps/**"
+  ],
+  "allowed": [
+    ".vendored/configs/git-deps.json"
+  ]
+}
