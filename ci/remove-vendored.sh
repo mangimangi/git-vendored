@@ -1,4 +1,11 @@
 #!/bin/bash
+# NOTE: this repository's own copy of the step git-vendored ships as
+# templates/remove-vendored.sh (installed at .vendored/pkg/git-vendored/remove-vendored.sh,
+# its job in .vendored/pkg/git-vendored/jobs.json). This repository can
+# include the shipped job only once a release that installs it is installed
+# here; a later change makes that switch and removes this script. Until then
+# a fix is made in both.
+#
 # ci/remove-vendored.sh - the step of git-vendored's own `remove-vendored`
 # job (started by hand only): remove one vendor with the installed
 # .vendored/remove and open the removal pull request. .vendored/remove

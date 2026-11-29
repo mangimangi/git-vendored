@@ -1,4 +1,11 @@
 #!/bin/bash
+# NOTE: this repository's own copy of the step git-vendored ships as
+# templates/update-vendored.sh (installed at .vendored/pkg/git-vendored/update-vendored.sh,
+# its job in .vendored/pkg/git-vendored/jobs.json). This repository can
+# include the shipped job only once a release that installs it is installed
+# here; a later change makes that switch and removes this script. Until then
+# a fix is made in both.
+#
 # ci/update-vendored.sh - the step of git-vendored's own `update-vendored`
 # job: install or update vendors with the installed .vendored/install and
 # open a pull request. The installed .vendored/install hands over to the

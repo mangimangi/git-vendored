@@ -13,6 +13,10 @@
 #      `Cannot access repo`). The values are never printed.
 #   2. bootstraps the candidate, this commit's code:
 #      VENDOR_CHECKOUT=<checkout> bash <checkout>/install.sh $(cat VERSION)
+#      and checks the files it ships for git-cicd to include are installed
+#      and listed in its manifest: .vendored/pkg/git-vendored/jobs.json and
+#      the step scripts update-vendored.sh and remove-vendored.sh
+#      (executable).
 #
 # No case installs git-deps for the candidate to use: labels and overrides
 # are the candidate's own. The cases:
@@ -140,6 +144,11 @@ FIRST_RELEASE="0.1.0"
 # $FIRST_RELEASE, `all` to it leaves git-vendored at $FIRST_RELEASE.
 KNOWN_STUCK="0.2.0"
 GV_MANIFEST=".vendored/manifests/git-vendored"
+# What the bootstrap installs for git-cicd to include (gv-2792): the two
+# step scripts, then the jobs file.
+SHIPPED=(.vendored/pkg/git-vendored/update-vendored.sh
+         .vendored/pkg/git-vendored/remove-vendored.sh
+         .vendored/pkg/git-vendored/jobs.json)
 # A vendor whose repository does not exist: reading it fails as reading a
 # private one without its token does ("not found").
 UNREADABLE_NAME="no-such-vendor"
@@ -229,7 +238,22 @@ bootstrap() {
     git init -q .
     copy_extraheaders "$PWD"
     VENDOR_CHECKOUT="$CHECKOUT" bash "$CHECKOUT/install.sh" "$CANDIDATE"
+    check_shipped
     commit "bootstrap git-vendored $CANDIDATE"
+}
+
+# check_shipped: the git-cicd jobs git-vendored ships and their step scripts
+# are installed (the scripts executable) and listed in its manifest.
+check_shipped() {
+    local f
+    for f in "${SHIPPED[@]}"; do
+        [ -f "$f" ] || fail "the bootstrap did not install $f"
+        grep -qxF -- "$f" "$GV_MANIFEST.files" 2>/dev/null \
+            || fail "$f is not listed in $GV_MANIFEST.files"
+    done
+    for f in "${SHIPPED[@]:0:2}"; do
+        [ -x "$f" ] || fail "the bootstrap installed $f not executable"
+    done
 }
 
 # newest_release: the highest v<X.Y.Z> tag of git-vendored, without the v.
