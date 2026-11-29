@@ -24,7 +24,6 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from conftest import git_deps_answer
 
 ROOT = Path(__file__).resolve().parent.parent
 INSTALL = ROOT / "templates" / "install"
@@ -56,7 +55,7 @@ HINT = ('a "not found" answer usually means a private repository; mark it '
 
 @pytest.fixture(autouse=True)
 def _fresh_run(monkeypatch):
-    monkeypatch.setattr(inst, "_LABELS_NOT_CONSULTED_SAID", False)
+    inst._LABELS_READ.clear()
     monkeypatch.delenv(inst.HANDOVER_ENV, raising=False)
     monkeypatch.delenv("VENDORED_PRIVATE", raising=False)
     monkeypatch.delenv("VENDORED_VENDOR", raising=False)

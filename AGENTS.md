@@ -125,12 +125,14 @@ locally the same way:
 
 Or just the suite: `pip install pytest pyyaml && python3 -m pytest tests/ -v`.
 
-Every test starts with git-deps absent (an empty current directory, no
-git-deps on `PATH`; `_no_ambient_git_deps` in `tests/conftest.py`), so a
-git-deps installed in the checkout or on the machine changes no result. A
-test that needs one asks for a stub (`git_deps_stub`) or the real one
-(`real_git_deps`); `tests/test_git_deps_control.py` runs the resolution tests
-under a planted git-deps that fails when called, to keep it that way.
+Every test starts in an empty current directory of its own (`_empty_cwd`
+in `tests/conftest.py`), so nothing of this checkout is read by a test that
+did not set it up. Labels (`git-deps.labels.json`) and `GIT_DEPS_OVERRIDES`
+are the installer's own: the tests commit a labels file into a local vendor
+repository (`labels_file`) or set the variable, and
+`tests/test_never_runs_git_deps.py` fails if anything the installer, the
+handover or `.vendored/remove` does runs a program named git-deps (a
+tripwire one first on `PATH` and one installed as the vendor git-deps).
 
 ### Shell tests (bats)
 

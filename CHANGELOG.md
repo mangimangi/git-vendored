@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+**git-vendored reads labels and overrides itself; git-deps is retired.** On 2026-11-29 the owner decided to fold labels and install-at-a-ref into git-vendored and retire git-deps (`mangimangi/git-dev`, decision "fold labels and install-at-a-ref into git-vendored, retire git-deps"). What 0.2.0 to 0.2.3 did only in a repository with git-deps installed is now unconditional, and nothing needs to be installed for it.
+
+- **Labels, always.** Every install reads the vendor's `git-deps.labels.json` (format 1, written by git-semver) from the root of its default branch, through git. `latest` is the newest version no `defect` or `eol` label rules out, each newer one named with its labels; a labelled version named with `--version` is refused unless `--allow-labelled`; `all` goes on past a refused vendor and exits non-zero. A labels file that cannot be read (not JSON, a format other than 1, the source unreadable) means the vendor is not installed; no file means no labels. A component's prefixed tags are labelled under their full tag name, so the "labels are not consulted for prefixed tags" warning is gone, as is the "git-deps not found ... labels were not consulted" line.
+- **Overrides, read by git-vendored.** `GIT_DEPS_OVERRIDES` (same name, same forms as git-deps 0.2.0: `<name-or-source>=<ref>` pairs, or a JSON file) is parsed by the installer. A key matches a vendor by name or source URL, with or without `git:`; a 40-hex ref is a commit, anything else a tag then a branch. A malformed value or a ref the source lacks stops the run before anything changes; a key naming no vendor of the run is said once. The manifest records the ref (the bare `X.Y.Z` for a `vX.Y.Z` tag) and the sha. `--pr` is refused while the variable is non-empty.
+- **git-deps is never run.** Neither an installed `.vendored/pkg/git-deps/git-deps` nor a `git-deps` on `PATH` is called, by the installer or the handover. A repository with git-deps installed as a vendor keeps it as an ordinary vendor (listed, updated by `all`, removable with `.vendored/remove git-deps`).
+- **A vendor is removed through a pull request.** `.vendored/check` reads the vendors registered at the base: a vendor there and not on the branch is a removal, accepted only on `chore/remove-<vendor>` (or `chore/remove-<vendor>/...`) and only when complete, as `.vendored/remove` leaves it; anywhere else, or when partial, it is a violation. `.vendored/remove` prints that branch name, keeps a file another vendor's manifest lists, and says the change goes in a pull request the repository's owner merges.
+
 ## [0.2.3] - 2026-11-29
 
 **A private vendor stays private, and one vendor that cannot be read no longer stops the update for every vendor.**

@@ -93,7 +93,7 @@ python3 .vendored/install all  # update all vendors
 python3 .vendored/install all --pr
 ```
 
-The update first brings git-vendored itself to the target version and installs the rest with that version's code. Run for `all`, `git-vendored` or git-vendored's repo, the installed `.vendored/install` resolves the target git-vendored (`--version`, default `latest`) through git-deps when it is present (see [Labels](#labels-versions-ruled-out-through-git-deps)), else with `git ls-remote --tags`, and when that is not the installed version it clones it at `v<X.Y.Z>` into a temporary directory outside the repository and runs that version's installer with the same arguments (`GIT_VENDORED_HANDOVER` is set for that run, so it does not hand over again). So a defect in the installed installer (version resolution, fetching vendors, manifests, pull requests) does not stop the update: a repository whose installed version is defective runs the same job, `.vendored/install all --pr` (the `update-vendored` job, or `install-vendored.yml`). This holds for every installed version from 0.1.0 on. If the handover cannot list or fetch git-vendored, it fails with `::error::` and does not fall back to the installed code.
+The update first brings git-vendored itself to the target version and installs the rest with that version's code. Run for `all`, `git-vendored` or git-vendored's repo, the installed `.vendored/install` resolves the target git-vendored (`--version`, default `latest`) from its tags (`git ls-remote --tags`) and its labels (see [Labels](#labels-versions-a-publisher-ruled-out)), or at an override (see [Installing at an override](#installing-at-an-override-for-a-test)), and when that is not the installed version it clones it at `v<X.Y.Z>` into a temporary directory outside the repository and runs that version's installer with the same arguments (`GIT_VENDORED_HANDOVER` is set for that run, so it does not hand over again). So a defect in the installed installer (version resolution, fetching vendors, manifests, pull requests) does not stop the update: a repository whose installed version is defective runs the same job, `.vendored/install all --pr` (the `update-vendored` job, or `install-vendored.yml`). This holds for every installed version from 0.1.0 on. If the handover cannot list or fetch git-vendored, it fails with `::error::` and does not fall back to the installed code.
 
 `all` includes git-vendored even when it was bootstrapped with `install.sh` and has no registry or config: it is updated first and registered (`.vendored/manifests/git-vendored.registry`, plus `.vendored/configs/git-vendored.json` as `{}` when missing); `.vendored/install git-vendored` does the same. No workflow is added on such an update.
 
@@ -116,37 +116,46 @@ The vendor, the version and the private flag can also be given through the envir
 VENDORED_VENDOR=git-cicd VENDORED_VERSION=latest python3 .vendored/install --pr
 ```
 
-### Labels: versions ruled out through git-deps
+### Labels: versions a publisher ruled out
 
-A publisher can label a version it released `defect` (it should not be used) or `eol` (past end of life), in `git-deps.labels.json` in its repository. git-vendored reads those labels through [git-deps](https://github.com/mangimangi/git-deps): it asks `git-deps resolve --source git:<vendor URL> --request <latest|X.Y.Z> --json` and decides from the answer's `status`. It parses no labels file itself.
+A publisher can label a version it released `defect` (it should not be used) or `eol` (past end of life). The labels live in `git-deps.labels.json` at the root of the publisher's default branch, format 1, written by [git-semver](https://github.com/mangimangi/git-semver) (`git-semver label <version> defect --reason "..." --fixed-in <version>`):
 
-**Label protection needs git-deps installed in the repository**: as the vendor `git-deps` (`python3 .vendored/install mangimangi/git-deps`, which puts it at `.vendored/pkg/git-deps/git-deps`), or as a `git-deps` on `PATH`. The installed vendor is used first.
+```json
+{"format": 1, "versions": {"v1.2.0": [{"name": "defect", "reason": "crashes on start", "date": "2026-11-28", "commit": "<sha>", "fixed_in": "1.3.0"}]}}
+```
+
+git-vendored reads that file itself, for every vendor and on every install, through git: one shallow fetch of the vendor's default branch (`git fetch --depth 1 <url> HEAD` into a temporary repository), with the same token as the tag listing. Nothing else needs to be installed. Keys are full tag names (`vX.Y.Z`, or `<prefix>vX.Y.Z` for a component's tags). `defect` and `eol` rule a version out; a label name git-vendored does not know rules nothing out. Unknown fields and top-level keys are ignored.
 
 - **`latest`** is the newest version no label rules out. Each newer version it passed over is named with its label, for example `tool: passed over 1.2.0 (newer than 1.1.0): defect: crashes on start (fixed in 1.3.0)`. When every version is ruled out, the install fails and installs nothing.
-- **A version named with `--version X.Y.Z`** (or `VENDORED_VERSION`) that a label rules out is refused before anything is fetched or written. The install prints `::error::<vendor> X.Y.Z is ruled out by a label`, then each label as git-deps gave it (`defect: <reason> (fixed in <version>)`), then the flag that would install it anyway, and exits 1 with the working tree unchanged.
+- **A version named with `--version X.Y.Z`** (or `VENDORED_VERSION`) that a label rules out is refused before anything is fetched or written. The install prints `::error::<vendor> X.Y.Z is ruled out by a label (git-deps.labels.json of <repo>):`, then each label (`defect: <reason> (fixed in <version>)`), then the flag that would install it anyway, and exits 1 with the working tree unchanged.
 - **`--allow-labelled`** installs a version named with `--version` even though a label rules it out, and prints the same label lines as `::warning::`. It never applies to `latest`: with the flag, `latest` still installs no labelled version.
 - **`all`** goes on past a refused vendor: the other vendors are updated (and with `--pr` their pull request is opened), then one `::error::` line names each refused vendor and version, and the run exits non-zero.
-- **The handover** resolves git-vendored's own target the same way, so `latest` git-vendored is never a labelled version. A labelled version named with `--version` is refused unless `--allow-labelled` is given (the flag is passed on to the handed-over run).
-- **git-deps cannot be asked**: an `unknown` answer (the vendor or its labels could not be read) or an `error` answer (for example a version with no tag) fails the install with git-deps's message. It never falls back to resolving from tags alone, since that could pick a ruled-out version.
+- **The handover** resolves git-vendored's own target with the same functions, so `latest` git-vendored is never a labelled version. A labelled version named with `--version` is refused unless `--allow-labelled` is given (the flag is passed on to the handed-over run).
+- **A labels file that cannot be read** (the vendor's default branch cannot be fetched, the file is not valid JSON, or its `format` is not 1) means the vendor is not installed, and the error says why. It never falls back to resolving from tags alone, since that could pick a ruled-out version. A vendor with no `git-deps.labels.json` (or no default branch) has no labels.
 - **The `update-vendored` job** never passes `--allow-labelled` and has no input for it: a run naming a labelled version is refused.
-
-**Without git-deps** (none installed or on `PATH`, or one that cannot be run, prints something other than one JSON object, or answers a `format` other than 1), versions resolve from the vendor's tags alone, exactly as before, and one line per run says so: `::warning::git-deps not found (...): labels were not consulted; resolving versions from tags alone`. A labelled version installs as it always did, and `--allow-labelled` has no effect. That never fails an install, so the bootstrap and repositories without git-deps keep working.
 
 #### Installing at an override, for a test
 
-To test a change across two tools before either is released, install one at an unreleased ref (a branch, a tag or a full 40-hex sha) with git-deps's **`GIT_DEPS_OVERRIDES`** (see "Overrides for one run" in git-deps's README). git-deps resolves the variable; git-vendored never reads its value and learns of an override only from `resolve`'s answer (`"overridden": true`). The key is the vendor's URL as git-vendored asks git-deps about it: the git URL of its `repo` (`owner/repo` means `https://github.com/owner/repo.git`, with `.git`).
+To test a change across two tools before either is released, install one at an unreleased ref (a branch, a tag or a full 40-hex sha) with **`GIT_DEPS_OVERRIDES`**, which git-vendored reads itself. Its value is either:
+
+- a comma-separated list of `<name-or-source>=<ref>` pairs (when the value contains `=`; each pair is split on its last `=`), or
+- the path of a JSON file holding an object of strings, `{"<name-or-source>": "<ref>"}`.
+
+A key names a vendor by its name (`git-vendored`) or by its source URL (the git URL of its `repo`: `owner/repo` means `https://github.com/owner/repo.git`), with or without a `git:` prefix. A ref of 40 lowercase hex characters is a commit, confirmed by fetching it; any other ref is looked up with `git ls-remote` as a tag (an annotated tag gives its commit), then as a branch, so a short sha is not found. An empty value is no value.
 
 ```bash
-GIT_DEPS_OVERRIDES='https://github.com/mangimangi/git-vendored.git=<sha>' python3 .vendored/install git-vendored
+GIT_DEPS_OVERRIDES='git-vendored=<sha>' python3 .vendored/install git-vendored
 ```
 
+- Before anything changes, the value is checked and the ref of every vendor it names in the run is looked up: a malformed value (a pair without a key or a ref, a file that cannot be read, is not valid JSON or is not an object of non-empty strings) or a ref the vendor does not have stops the run with an error naming it, and nothing is changed. A key that names no vendor of the run is said once and is not an error.
 - The vendor is fetched at the override's commit (`git init` and `git fetch --depth 1 <url> <sha>`), whatever kind of ref it is, and its `install.sh` runs from that checkout as for a release, with `VENDOR_REF` set to the ref (the positional version argument is the bare version when the ref is a `vX.Y.Z` tag, else the ref). This installs the ref's files only for a vendor whose `install.sh` installs from `VENDOR_CHECKOUT` (git-vendored's own does).
-- `.vendored/manifests/<vendor>.version` records the ref and `.commit` the sha. The vendor counts as up to date only when both are the recorded ones, so a branch that moved is installed again.
-- One line per overridden vendor says so: `::warning::<vendor>: installing override <ref> (<sha>), not a release; labels not consulted`. Labels are not consulted for it (git-deps does not read them for an overridden source), and `--allow-labelled` does not matter. Any other vendor in the same run resolves as usual, labels included.
-- **`--pr` is refused while `GIT_DEPS_OVERRIDES` is set**, before anything is changed or pushed: an install at an unreleased ref is for a test workspace and is never proposed to a repository. This refusal comes before the missing-token one, so it is the reason given in CI or not and with a write token or without. Only whether the variable is set is checked. A pull request is also never opened for a result installed at an override.
+- `.vendored/manifests/<vendor>.version` records the ref (the bare `X.Y.Z` when the ref is a `vX.Y.Z` tag) and `.commit` the sha. The vendor counts as up to date only when both are the recorded ones, so a branch that moved is installed again.
+- One line per overridden vendor says so: `::warning::<vendor>: installing override <ref> (<sha>), not a release; labels not consulted`. Labels are not consulted for it, and `--allow-labelled` does not matter. Any other vendor in the same run resolves as usual, labels included.
+- **`--pr` is refused while `GIT_DEPS_OVERRIDES` is set** (to a non-empty value), before anything is changed or pushed: an install at an unreleased ref is for a test workspace and is never proposed to a repository. This refusal comes before the missing-token one, so it is the reason given in CI or not and with a write token or without. A pull request is also never opened for a result installed at an override.
 - The handover hands over to an overridden git-vendored commit the same way, which is how an unreleased git-vendored is tested.
 
-The token reaches git-deps only through its environment (the vendor URL's HTTP header, as for git itself), never on its command line, and is removed from anything printed.
+The token reaches git only through its environment (the vendor URL's HTTP header), never on a command line, and is removed from anything printed.
+
 
 ### Which token does what
 
