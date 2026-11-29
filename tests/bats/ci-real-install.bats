@@ -4,7 +4,7 @@
 # reaches the network, nothing is installed). Checks the commands and pins,
 # the anonymous and token runs, the copied extraheader, cleanup of the
 # scratch, failures, that a sentinel token never reaches the output, and the
-# five cases (absent, present, override, upgrade, first) with their
+# six cases (absent, present, override, upgrade, first, unreadable) with their
 # failures.
 
 load ci-helpers
@@ -115,6 +115,19 @@ case "$1" in
                     # test, which installs itself.
                     sha="${GIT_DEPS_OVERRIDES##*=}"
                     echo "::warning::git-vendored: handing over to override $sha ($sha), not a release; labels not consulted"
+                    if [ -f .vendored/manifests/no-such-vendor.registry ]; then
+                        # The unreadable case: the others update, the run
+                        # fails naming the vendor it could not read.
+                        echo "$sha" > "$m.version"
+                        echo "$sha" > "$m.commit"
+                        [ -n "${STUB_SEMVER_STAYS:-}" ] || echo 0.5.0 > .vendored/manifests/git-semver.version
+                        echo "results=[{\"vendor\": \"git-semver\", \"new_version\": \"0.5.0\"}, {\"vendor\": \"git-vendored\", \"new_version\": \"$sha\", \"changed\": true}]"
+                        [ -n "${STUB_UNNAMED:-}" ] || {
+                            echo '::error::no-such-vendor: a "not found" answer usually means a private repository; mark it private ...'
+                            echo "::error::no-such-vendor could not be read (git-deps could not read x); it was not installed"
+                        }
+                        exit "${STUB_UNREADABLE_EXIT:-1}"
+                    fi
                     echo "${STUB_UPGRADE_RECORDS:-$sha}" > "$m.version"
                     echo "$sha" > "$m.commit"
                     [ -n "${STUB_OLD_INSTALLER:-}" ] || cp "$CHECKOUT_DIR/templates/install" .vendored/install
@@ -190,10 +203,10 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "python3 [.vendored/check] [--base] [install-commit-sha]"
     logged "check branch=chore/install-git-semver head=chore/install-git-semver"
     logged "git init -q ."
-    [ "$(count 'python3 [.vendored/install]')" -eq 12 ]
+    [ "$(count 'python3 [.vendored/install]')" -eq 16 ]
     ! logged "gh_token=$SENTINEL"
-    [ "$(count 'gh_token=<unset> others=')" -eq 20 ]
-    [ "$(count 'commit -q -m')" -eq 11 ]
+    [ "$(count 'gh_token=<unset> others=')" -eq 26 ]
+    [ "$(count 'commit -q -m')" -eq 14 ]
     [ "$(count 'install.sh [7.8.9]')" -eq 3 ]
     no_scratch_left
 }
@@ -207,8 +220,8 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     [[ "$output" != *"anonymous run only"* ]]
     [[ "$output" != *"$SENTINEL"* ]]
     [[ "$output" != *outer* ]]
-    [ "$(count 'gh_token=<unset> others=')" -eq 20 ]
-    [ "$(count "gh_token=$SENTINEL others=")" -eq 20 ]
+    [ "$(count 'gh_token=<unset> others=')" -eq 26 ]
+    [ "$(count "gh_token=$SENTINEL others=")" -eq 26 ]
     ! logged "others=outer"
     [ "$(count 'install.sh [7.8.9]')" -eq 6 ]
     no_scratch_left
@@ -225,7 +238,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     run_step CICD_WRITE_TOKEN="$SENTINEL"
     [ "$status" -eq 0 ]
     logged "git -C $WORK get-regexp"
-    [ "$(wc -l < "$STUB_GIT_CONFIG")" -eq 10 ]
+    [ "$(wc -l < "$STUB_GIT_CONFIG")" -eq 12 ]
     while IFS=$'\t' read -r dir key value; do
         [[ "$dir" == "$WORK/.real-install."* ]]
         [ "$key" = "http.https://github.com/.extraheader" ]
@@ -387,8 +400,8 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "all overrides=https://github.com/mangimangi/git-vendored.git=$CHECKOUT_SHA"
     [[ "$output" == *"all from registered git-vendored 0.2.0 ended at $CHECKOUT_SHA"* ]]
     [[ "$output" == *"anonymous run, case upgrade, passed"* ]]
-    # The override is set for that one run only.
-    [ "$(grep -c "^all overrides=https" "$STUB_LOG")" -eq 1 ]
+    # The override is set for that run and the unreadable case's only.
+    [ "$(grep -c "^all overrides=https" "$STUB_LOG")" -eq 2 ]
     [ "$(grep -cx "all overrides=" "$STUB_LOG")" -eq 1 ]
 }
 
@@ -469,4 +482,32 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     run_step STUB_NEWEST=0.2.1 STUB_FIRST_REPORTED=0.1.0
     [ "$status" -eq 1 ]
     [[ "$output" == *"git-vendored was reported at '0.1.0', its manifest says 0.2.1"* ]]
+}
+
+@test "unreadable: all goes past the unreadable vendor, updates the others, fails naming it" {
+    run_step
+    [ "$status" -eq 0 ]
+    logged "python3 [.vendored/install] [mangimangi/git-semver] [--version] [0.1.2]"
+    [[ "$output" == *"all went past the unreadable no-such-vendor: git-semver 0.5.0 and git-vendored $CHECKOUT_SHA installed"* ]]
+    [[ "$output" == *"anonymous run, case unreadable, passed"* ]]
+    [ "$(grep -c "^all overrides=https" "$STUB_LOG")" -eq 2 ]
+}
+
+@test "unreadable: all exiting 0 fails the step" {
+    run_step STUB_UNREADABLE_EXIT=0
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"all with the unreadable no-such-vendor exited 0"* ]]
+    no_scratch_left
+}
+
+@test "unreadable: the vendor not named fails the step" {
+    run_step STUB_UNNAMED=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"expected in the output: ::error::no-such-vendor could not be read"* ]]
+}
+
+@test "unreadable: the real vendor not updated fails the step" {
+    run_step STUB_SEMVER_STAYS=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"git-semver was not updated past 0.1.2 (it is at '0.1.2')"* ]]
 }

@@ -252,6 +252,29 @@ def save_config(config):
         f.write("\n")
 
 
+# ── A vendor that cannot be read ──────────────────────────────────────────
+
+class VendorUnreadable(SystemExit):
+    """A vendor's version could not be resolved or the vendor fetched.
+
+    Raised (after the error is printed) before anything of the vendor is
+    written. It is a SystemExit with code 1, so a run for one vendor fails
+    as it always has; the `all` loop catches it and goes on with the other
+    vendors. `reason` is the error in one line, for the pull request body.
+    """
+
+    def __init__(self, reason):
+        super().__init__(1)
+        self.reason = reason
+
+
+PRIVATE_HINT = (
+    "{name}: a \"not found\" answer usually means a private repository; "
+    "mark it private by running the update for that vendor once with the "
+    "private flag: .vendored/install {name} --private (or the "
+    "update-vendored job with vendor={name} private=true)")
+
+
 # ── Auth helpers ──────────────────────────────────────────────────────────
 
 WRITE_TOKEN_ENV = "CICD_WRITE_TOKEN"
@@ -278,7 +301,8 @@ def get_auth_token(vendor_config=None, private=False):
         if not token:
             print(f"::error::{READ_TOKEN_ENV} (or {WRITE_TOKEN_ENV}) required "
                   "for private vendor repos")
-            sys.exit(1)
+            raise VendorUnreadable(f"{READ_TOKEN_ENV} (or {WRITE_TOKEN_ENV}) "
+                                   "is required for a private vendor")
         return token
     return os.environ.get("GITHUB_TOKEN", os.environ.get("GH_TOKEN", ""))
 
@@ -421,7 +445,7 @@ def list_tags(repo, token):
             print(detail)
         print(f"Ensure the repo exists; a private vendor needs "
               f"{READ_TOKEN_ENV} (or {WRITE_TOKEN_ENV}).")
-        sys.exit(1)
+        raise VendorUnreadable(f"cannot access repo {repo}")
     return tags
 
 
@@ -475,7 +499,7 @@ def fetch_vendor(repo, tag, token, commit=None, by_commit=False):
             detail = _scrub(result.stderr, token)
             if detail:
                 print(detail)
-            sys.exit(1)
+            raise VendorUnreadable(f"failed to fetch {repo} at {at}")
         if commit:
             head = subprocess.run(
                 ["git", "-C", checkout, "rev-parse", "HEAD"],
@@ -799,11 +823,12 @@ def resolve_with_git_deps(vendor_name, repo, requested_version, token, answer,
               "not installed (labels must be read to resolve a version)")
         if error:
             print(error)
-        sys.exit(1)
+        raise VendorUnreadable(f"git-deps could not read {repo}")
     print(f"::error::git-deps could not resolve version "
           f"{requested_version or 'latest'} of {vendor_name} ({repo}): "
           f"{error or f'status {status!r}'}")
-    sys.exit(1)
+    raise VendorUnreadable(f"git-deps could not resolve version "
+                           f"{requested_version or 'latest'} of {repo}")
 
 
 def resolve_version(vendor_name, repo, requested_version, token, prefix="",
@@ -831,12 +856,14 @@ def resolve_version(vendor_name, repo, requested_version, token, prefix="",
     resolved, reason = pick_version(tags, requested_version, prefix)
     if resolved is None:
         if reason.startswith("no tag"):
+            why = f"version {requested_version} has no tag in {repo}"
             print(f"::error::Version {requested_version} of {vendor_name} "
                   f"has no tag in {repo}")
         else:
+            why = f"{repo} has no version tags"
             print(f"::error::{repo} has no version tags "
                   f"(expected tags like v1.0.0)")
-        sys.exit(1)
+        raise VendorUnreadable(why)
     return resolved
 
 
@@ -1528,6 +1555,9 @@ def _add_from_checkout(repo, resolved, token, name, deps_mode,
         if not protected:
             protected = {f".vendored/pkg/{new_key}/**"}
         new_entry["protected"] = sorted(protected)
+    if private:
+        # Repository-owned: kept by every later update (refresh_registry).
+        new_entry["private"] = True
 
     save_vendor_config(new_key, new_entry)
 
@@ -1726,8 +1756,21 @@ def output_results(results):
 
 # ── PR creation ───────────────────────────────────────────────────────────
 
-def get_pr_metadata(results):
-    """Determine PR branch, title, and body from install results."""
+def get_pr_metadata(results, skipped=None):
+    """Determine PR branch, title, and body from install results.
+
+    `skipped` (one line per vendor an `all` run did not install, with why)
+    is listed at the end of the body.
+    """
+    meta = _pr_metadata(results)
+    if meta is not None and skipped:
+        meta["body"] += ("\n\n**Skipped** (not installed; the run failed "
+                         "for them):\n"
+                         + "".join(f"\n- {line}" for line in skipped))
+    return meta
+
+
+def _pr_metadata(results):
     changed = [r for r in results if r["changed"]]
     if not changed:
         return None
@@ -1919,8 +1962,10 @@ NO_CHECKS_NOTE = (
     f"this pull request; a `{WRITE_TOKEN_ENV}` secret changes that.")
 
 
-def create_pull_request(results):
+def create_pull_request(results, skipped=None):
     """Create a PR with vendor install changes.
+
+    `skipped` names the vendors an `all` run could not install, for the body.
 
     Never for a vendor installed at an override: that is refused before
     any branch is made or pushed.
@@ -1931,7 +1976,7 @@ def create_pull_request(results):
               "installed at a git-deps override (an unreleased ref, for a "
               "test); nothing was pushed.")
         sys.exit(1)
-    meta = get_pr_metadata(results)
+    meta = get_pr_metadata(results, skipped)
     if meta is None:
         print("No vendor changes to create PR for")
         return
@@ -2432,6 +2477,27 @@ def register_git_vendored(registry):
             f.write("{}\n")
 
 
+def _marked(vendor_name, vendor_config, private):
+    """The vendor's registry, marked private first when `private` is set.
+
+    For an update of one existing vendor with the private flag: its
+    registry gets `"private": true` (written now, so it is kept also when
+    the vendor is already current and skipped), and the update reads it
+    with the read token. Without the flag the registry is left as it is.
+    """
+    if not private or vendor_config.get("private") is True:
+        return vendor_config
+    registry = read_registry(vendor_name)
+    if registry is None:
+        registry = {k: v for k, v in vendor_config.items()
+                    if k in REGISTRY_FIELDS}
+    registry["private"] = True
+    write_registry(vendor_name, registry)
+    print(f"{vendor_name}: marked private in "
+          f"{MANIFESTS_DIR}/{vendor_name}.registry")
+    return {**vendor_config, "private": True}
+
+
 def list_vendors():
     """List installed vendors in dependency order, one per line.
 
@@ -2611,6 +2677,7 @@ def run(args, parser):
             sorted_names = [GIT_VENDORED] + sorted_names
         results = []
         refused = []
+        unreadable = []
         for name in sorted_names:
             vcfg = vendors[name]
             try:
@@ -2621,23 +2688,35 @@ def run(args, parser):
                         allow_labelled=args.allow_labelled))
             except LabelledVersionRefused as e:
                 refused.append(e)
+            except VendorUnreadable as e:
+                # Nothing of it was written: go on with the other vendors.
+                print(f"::error::{PRIVATE_HINT.format(name=name)}")
+                unreadable.append((name, e.reason))
         if results:
             output_results(results)
-        if refused:
-            # The vendors that updated still get their pull request; the
-            # run then fails, naming each vendor it refused.
+        if refused or unreadable:
+            # The vendors that updated still get their pull request, which
+            # names the ones skipped; the run then fails, naming each.
+            skipped = [f"{e.vendor_name} {e.version}: refused, a git-deps "
+                       "label rules it out" for e in refused]
+            skipped += [f"{name}: could not be read ({reason})"
+                        for name, reason in unreadable]
             if args.pr and results:
-                create_pull_request(results)
+                create_pull_request(results, skipped)
             for e in refused:
                 print(f"::error::{e.vendor_name} {e.version} was refused: a "
                       "label rules it out (see above); it was not installed")
+            for name, reason in unreadable:
+                print(f"::error::{name} could not be read ({reason}); it was "
+                      "not installed")
             sys.exit(1)
     elif _is_repo_spec(args.target) and registered_name:
         # Repo (URL or owner/repo) of a registered vendor — update path
         name = registered_name
         print(f"{args.target} is registered as vendor '{name}'; updating it")
         result = install_existing_vendor(
-            name, vendors[name], args.version, args.force,
+            name, _marked(name, vendors[name], args.private), args.version,
+            args.force,
             deps_mode=args.deps,
             allow_labelled=args.allow_labelled
         )
@@ -2655,7 +2734,8 @@ def run(args, parser):
     elif gv_registry:
         # git-vendored by name, installed but just registered — update path
         result = install_existing_vendor(
-            GIT_VENDORED, gv_registry, args.version, args.force,
+            GIT_VENDORED, _marked(GIT_VENDORED, gv_registry, args.private),
+            args.version, args.force,
             deps_mode=args.deps,
             allow_labelled=args.allow_labelled
         )
@@ -2664,7 +2744,9 @@ def run(args, parser):
     elif args.target in vendors:
         # Existing vendor by name — update path
         result = install_existing_vendor(
-            args.target, vendors[args.target], args.version, args.force,
+            args.target, _marked(args.target, vendors[args.target],
+                                 args.private),
+            args.version, args.force,
             deps_mode=args.deps,
             allow_labelled=args.allow_labelled
         )
