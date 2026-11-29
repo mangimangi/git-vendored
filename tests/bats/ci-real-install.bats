@@ -4,8 +4,8 @@
 # reaches the network, nothing is installed). Checks the commands and pins,
 # the anonymous and token runs, the copied extraheader, cleanup of the
 # scratch, failures, that a sentinel token never reaches the output, and the
-# eight cases (install, labelled, override, legacy, remove, upgrade, first,
-# unreadable) with their failures.
+# eight cases (install, labelled, override, legacy, remove (with --pr),
+# upgrade, first, unreadable) with their failures.
 
 load ci-helpers
 
@@ -45,6 +45,9 @@ case "$*" in
         exit 0 ;;
     "init -q .") mkdir -p .git ;;
     "rev-parse HEAD") echo "install-commit-sha" ;;
+    "symbolic-ref --short HEAD") echo "${STUB_NOW_ON:-main}" ;;
+    "--git-dir "*" rev-parse refs/heads/chore/remove-"*"~1")
+        echo "${STUB_PUSHED_PARENT:-install-commit-sha}" ;;
     "status --porcelain") [ -e .changed ] && echo " M changed" ;;
     "ls-remote https://github.com/mangimangi/git-vendored.git refs/heads/main")
         [ -n "${STUB_NO_HEAD:-}" ] || printf '%s\trefs/heads/main\n' "$HEAD_SHA" ;;
@@ -208,6 +211,17 @@ case "$1" in
         echo "remove $2 $3" >> "$STUB_LOG"
         [ -n "${STUB_REMOVE_FAIL:-}" ] && exit 3
         [ -n "${STUB_REMOVE_KEEPS:-}" ] || rm -f ".vendored/manifests/$2."*
+        if [ "${3:-}" = "--pr" ]; then
+            # The pull request call, made through the gh first on PATH (the
+            # step's stub) with the write token, as templates/remove makes it.
+            [ -n "${STUB_PR_FAIL:-}" ] && exit 7
+            [ -n "${STUB_PR_PRINTS_TOKEN:-}" ] && echo "token: $CICD_WRITE_TOKEN"
+            [ -n "${STUB_PR_NO_CALL:-}" ] && { echo "Created PR: https://real-install.invalid/o/r/pull/1"; exit 0; }
+            url="$(GH_TOKEN="${STUB_PR_TOKEN:-$CICD_WRITE_TOKEN}" gh pr create --title "chore: remove $2" \
+                --body "b" --head "chore/remove-$2" --base "${STUB_PR_BASE:-main}")"
+            echo "Created PR: $url"
+            exit 0
+        fi
         [ -n "${STUB_REMOVE_SILENT:-}" ] || \
             echo "Commit this on a branch named chore/remove-$2: the vendor check accepts the removal there."
         ;;
@@ -244,7 +258,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "git init -q ."
     [ "$(count 'python3 [.vendored/install]')" -eq 21 ]
     ! logged "gh_token=$SENTINEL"
-    [ "$(count 'gh_token=<unset> others=')" -eq 36 ]
+    [ "$(count 'gh_token=<unset> others=')" -eq 38 ]
     [ "$(count 'commit -q -m')" -eq 18 ]
     [ "$(count 'install.sh [7.8.9]')" -eq 4 ]
     no_scratch_left
@@ -259,8 +273,8 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     [[ "$output" != *"anonymous run only"* ]]
     [[ "$output" != *"$SENTINEL"* ]]
     [[ "$output" != *outer* ]]
-    [ "$(count 'gh_token=<unset> others=')" -eq 36 ]
-    [ "$(count "gh_token=$SENTINEL others=")" -eq 36 ]
+    [ "$(count 'gh_token=<unset> others=')" -eq 38 ]
+    [ "$(count "gh_token=$SENTINEL others=")" -eq 38 ]
     ! logged "others=outer"
     [ "$(count 'install.sh [7.8.9]')" -eq 8 ]
     no_scratch_left
@@ -506,6 +520,63 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "check branch=chore/not-a-removal head=chore/not-a-removal"
     [[ "$output" == *"git-semver removed on chore/remove-git-semver, the vendor check passed there and only there"* ]]
     [[ "$output" == *"anonymous run, case remove, passed"* ]]
+}
+
+@test "remove: --pr against a scratch origin, the call into the starting branch, the pushed branch checked" {
+    run_step
+    [ "$status" -eq 0 ]
+    logged "git checkout -q -f main"
+    logged "git branch -q -D chore/remove-git-semver"
+    logged "git init -q --bare $WORK/.real-install."
+    logged "git remote add origin $WORK/.real-install."
+    logged "python3 [.vendored/remove] [git-semver] [--pr]"
+    logged "rev-parse refs/heads/chore/remove-git-semver~1"
+    logged "git fetch -q origin chore/remove-git-semver"
+    logged "git checkout -q --detach FETCH_HEAD"
+    [ "$(count 'check branch=chore/remove-git-semver head=chore/remove-git-semver')" -eq 2 ]
+    [[ "$output" == *"--pr pushed chore/remove-git-semver to a scratch origin (one commit, the vendor check passes), proposed it into main, back on main"* ]]
+    [[ "$output" != *"real-install-fake-write-token"* ]]
+}
+
+@test "remove: a failing --pr fails the step" {
+    run_step STUB_PR_FAIL=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *".vendored/remove git-semver --pr failed"* ]]
+}
+
+@test "remove: --pr printing the token fails the step" {
+    run_step STUB_PR_PRINTS_TOKEN=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not expected in the output: real-install-fake-write-token"* ]]
+}
+
+@test "remove: --pr making no pull request call fails the step" {
+    run_step STUB_PR_NO_CALL=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"made no pull request call"* ]]
+}
+
+@test "remove: a pull request into another branch fails the step" {
+    run_step STUB_PR_BASE=elsewhere
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"the pull request is not into main"* ]]
+}
+
+@test "remove: a pull request call without the write token fails the step" {
+    run_step STUB_PR_TOKEN=other
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"not made with the write token"* ]]
+}
+
+@test "remove: --pr leaving the checkout elsewhere fails the step" {
+    run_step STUB_NOW_ON=chore/remove-git-semver
+    [ "$status" -eq 1 ]
+}
+
+@test "remove: a pushed branch that is not one commit on the start fails the step" {
+    run_step STUB_PUSHED_PARENT=other-sha
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"the pushed chore/remove-git-semver is not one commit on main"* ]]
 }
 
 @test "remove: a failing remove fails the step" {

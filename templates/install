@@ -1714,10 +1714,11 @@ def _push_url():
 
 
 def push_branch(branch, token=None):
-    """Push the install branch, with `token` when given.
+    """Push `branch` to origin, with `token` when given.
 
-    --force-with-lease: these install branches are ephemeral automation
+    --force-with-lease: install branches are ephemeral automation
     artifacts; a stale remote ref from a prior run must not block the push.
+    (.vendored/remove --pr pushes only a branch origin does not have.)
 
     With a token (the write token), it is passed as an http.extraHeader for
     origin's push URL through GIT_CONFIG_* (see _auth_env): never in argv,
@@ -1731,6 +1732,23 @@ def push_branch(branch, token=None):
         env = _auth_env(os.environ.copy(), _push_url(), _auth_header(token))
     return subprocess.run(
         ["git", "push", "--force-with-lease", "-u", "origin", branch],
+        capture_output=True, text=True, env=env,
+    )
+
+
+def _gh_env(token):
+    """The environment gh runs in: GH_TOKEN set to `token` when given."""
+    env = os.environ.copy()
+    if token:
+        env["GH_TOKEN"] = token
+    return env
+
+
+def open_pull_request(title, body, head, base, env):
+    """Open a pull request of `head` into `base` with gh (the host act)."""
+    return subprocess.run(
+        ["gh", "pr", "create", "--title", title, "--body", body,
+         "--head", head, "--base", base],
         capture_output=True, text=True, env=env,
     )
 
@@ -1848,11 +1866,8 @@ def create_pull_request(results, skipped=None):
     # GitHub starts no workflows for a pull request opened with a workflow's
     # own GITHUB_TOKEN, so it would get no checks.
     pat = write_token()
-    gh_env = os.environ.copy()
-    github_token = os.environ.get("GITHUB_TOKEN", "")
-    pr_token = pat or github_token
-    if pr_token:
-        gh_env["GH_TOKEN"] = pr_token
+    pr_token = pat or os.environ.get("GITHUB_TOKEN", "")
+    gh_env = _gh_env(pr_token)
 
     subprocess.run(
         ["git", "config", "user.name", "github-actions[bot]"],
@@ -1946,11 +1961,7 @@ def create_pull_request(results, skipped=None):
     if not pat:
         body += NO_CHECKS_NOTE
 
-    pr_result = subprocess.run(
-        ["gh", "pr", "create", "--title", title, "--body", body,
-         "--head", branch, "--base", "main"],
-        capture_output=True, text=True, env=gh_env,
-    )
+    pr_result = open_pull_request(title, body, branch, "main", gh_env)
 
     if pr_result.returncode != 0:
         output = pr_result.stdout + pr_result.stderr

@@ -70,7 +70,15 @@
 #              `.vendored/remove $VENDOR_NAME --force` (which names that
 #              branch) and a commit: `.vendored/check --base <install
 #              commit>` passes as on chore/remove-$VENDOR_NAME and fails as
-#              on any other branch.
+#              on any other branch. Then, back on the starting branch with
+#              $VENDOR_NAME installed, `.vendored/remove $VENDOR_NAME --pr`
+#              against a scratch bare origin, gh (the pull request call,
+#              the only part replaced) a stub: the pushed branch is one
+#              commit on the install commit and passes `.vendored/check`
+#              there, the call is gh pr create from the branch into the
+#              starting branch with the write token, the checkout is back
+#              on the starting branch and clean, and the (fake) token is
+#              never printed.
 #   upgrade  - the update job's path, from an installed release to this
 #              commit (gv-27ec). The newest released git-vendored (the
 #              highest v<X.Y.Z> tag of $GV_URL) is bootstrapped with its own
@@ -108,8 +116,9 @@
 # GH_TOKEN set from it (the token update-vendored hands .vendored/install).
 # A pull request from a fork has no secret: then only the anonymous run
 # happens, and the step says so. No token is printed (no set -x; it is only
-# ever in the environment). No pull request is opened, nothing is pushed, no
-# gh, no platform API call.
+# ever in the environment). No pull request is opened, nothing is pushed
+# (but to the remove case's scratch origin), no real gh (the remove case's
+# is a stub), no platform API call.
 set -euo pipefail
 
 VENDOR_SPEC="mangimangi/git-semver"
@@ -135,6 +144,10 @@ GV_MANIFEST=".vendored/manifests/git-vendored"
 # private one without its token does ("not found").
 UNREADABLE_NAME="no-such-vendor"
 UNREADABLE_URL="https://github.com/mangimangi/git-vendored-real-install-no-such-repo.git"
+# remove --pr: the write token it is given (fake: the push goes to a scratch
+# bare origin, the pull request call to a stub) and the URL the stub answers.
+FAKE_WRITE_TOKEN="real-install-fake-write-token"
+FAKE_PR_URL="https://real-install.invalid/o/r/pull/1"
 
 CHECKOUT="$(pwd)"
 CANDIDATE="$(cat "$CHECKOUT/VERSION")"
@@ -453,8 +466,9 @@ case_legacy() {
 }
 
 case_remove() {
-    local base log="$SCRATCH_LOG" branch="chore/remove-$VENDOR_NAME"
+    local base start log="$SCRATCH_LOG" branch="chore/remove-$VENDOR_NAME"
     bootstrap
+    start="$(git symbolic-ref --short HEAD)"
     python3 .vendored/install "$VENDOR_SPEC" --version "$INSTALL_VERSION"
     check_installed "$INSTALL_VERSION"
     commit "install $VENDOR_NAME $INSTALL_VERSION"
@@ -474,6 +488,60 @@ case_remove() {
         fail "the removal of $VENDOR_NAME passed the vendor check on another branch"
     fi
     echo "real-install: $VENDOR_NAME removed on $branch, the vendor check passed there and only there"
+    remove_with_pr "$start" "$base" "$branch"
+}
+
+# remove_with_pr <start> <base> <branch>: back on <start> with the vendor
+# installed, `.vendored/remove $VENDOR_NAME --pr` against a scratch bare
+# origin, with gh (the pull request call) replaced by a stub that records
+# its arguments: nothing else is replaced. The pushed branch holds one
+# commit on <base>, the call is into <start>, the checkout is back on <start>
+# and clean, the fake write token is never printed, and the pushed branch
+# passes .vendored/check.
+remove_with_pr() {
+    local start="$1" base="$2" branch="$3" log="$SCRATCH_LOG"
+    local origin="$PWD/.git/real-install-origin.git" bin="$PWD/.git/real-install-bin"
+    local gh_log="$PWD/.git/real-install-gh.log" now
+    git checkout -q -f "$start"
+    git branch -q -D "$branch"
+    git init -q --bare "$origin"
+    git remote add origin "$origin"
+    git push -q origin "$start"
+    mkdir -p "$bin"
+    cat > "$bin/gh" <<GH
+#!/bin/bash
+printf '%s\n' "\$@" > "$gh_log"
+[ "\${GH_TOKEN:-}" = "$FAKE_WRITE_TOKEN" ] && echo "GH_TOKEN=the write token" >> "$gh_log"
+echo "$FAKE_PR_URL"
+GH
+    chmod +x "$bin/gh"
+    PATH="$bin:$PATH" CICD_WRITE_TOKEN="$FAKE_WRITE_TOKEN" \
+        run_logged "$log" python3 .vendored/remove "$VENDOR_NAME" --pr \
+        || fail ".vendored/remove $VENDOR_NAME --pr failed"
+    expect_in "$log" "Created PR: $FAKE_PR_URL"
+    expect_not_in "$log" "$FAKE_WRITE_TOKEN"
+    [ -f "$gh_log" ] || fail ".vendored/remove --pr made no pull request call"
+    grep -qx -- "pr" "$gh_log" && grep -qx -- "create" "$gh_log" \
+        || fail "the pull request call was not gh pr create"
+    grep -A1 -x -- "--base" "$gh_log" | tail -n1 | grep -qx -- "$start" \
+        || fail "the pull request is not into $start"
+    grep -A1 -x -- "--head" "$gh_log" | tail -n1 | grep -qx -- "$branch" \
+        || fail "the pull request is not from $branch"
+    grep -qx "GH_TOKEN=the write token" "$gh_log" \
+        || fail "the pull request call was not made with the write token"
+    now="$(git symbolic-ref --short HEAD)"
+    [ "$now" = "$start" ] || fail ".vendored/remove --pr left the checkout on '$now', not $start"
+    [ -z "$(git status --porcelain)" ] || fail ".vendored/remove --pr left the working tree changed"
+    [ "$(git --git-dir "$origin" rev-parse "refs/heads/$branch~1")" = "$base" ] \
+        || fail "the pushed $branch is not one commit on $start"
+    git fetch -q origin "$branch"
+    git checkout -q --detach FETCH_HEAD
+    [ ! -e ".vendored/manifests/$VENDOR_NAME.files" ] \
+        || fail "$VENDOR_NAME's manifest is still on the pushed $branch"
+    CICD_SOURCE_BRANCH="$branch" GITHUB_HEAD_REF="$branch" \
+        run_logged "$log" python3 .vendored/check --base "$base" \
+        || fail "the pushed $branch failed the vendor check"
+    echo "real-install: .vendored/remove $VENDOR_NAME --pr pushed $branch to a scratch origin (one commit, the vendor check passes), proposed it into $start, back on $start"
 }
 
 case_upgrade() {

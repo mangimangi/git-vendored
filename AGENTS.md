@@ -28,7 +28,8 @@ docs/                # guides and planning
 python3 .vendored/install <owner/repo>       # install a vendor
 python3 .vendored/install all                 # update all vendors
 python3 .vendored/install all --pr            # update all + open PR
-python3 .vendored/remove <vendor>             # uninstall a vendor
+python3 .vendored/remove <vendor>             # uninstall a vendor (working tree only)
+python3 .vendored/remove <vendor> --pr        # commit it on chore/remove-<vendor>, push, open a PR (CICD_WRITE_TOKEN; never auto-merged)
 python3 .vendored/check                       # run file protection checks
 python3 .vendored/audit                       # validate configs against schemas
 python3 .vendored/feedback                    # vendor support/bug-report info
@@ -75,7 +76,10 @@ computes from the tags and `git-deps.labels.json` read through git, never
 `GIT_DEPS_OVERRIDES` to the head of its `main`: `--pr` refused, then the
 manifest records the sha) and `remove` (git-semver installed, then removed
 with `.vendored/remove` on `chore/remove-git-semver`: `.vendored/check`
-passes as on that branch and fails as on another). The other four start
+passes as on that branch and fails as on another; then, back on the
+starting branch, `.vendored/remove git-semver --pr` against a scratch bare
+origin with `gh` stubbed, the only part replaced: the pushed branch is one
+commit and passes `.vendored/check`, the call is into the starting branch). The other four start
 from a released, registered git-vendored and run `all`: `legacy` from 0.2.3
 with git-deps 0.2.0 and git-semver installed, to this commit (overridden to
 the checkout's HEAD), then with the installed git-deps and one on `PATH`
@@ -92,7 +96,7 @@ that override to the checkout's HEAD need that commit on GitHub (a pull
 request's head is); run locally on an unpushed commit, they cannot fetch
 it. It runs once without a token and once with `GH_TOKEN` from
 `CICD_WRITE_TOKEN` when the secret is present (a fork's pull request has
-none: anonymous run only). It opens no pull request and pushes nothing. A job gets only
+none: anonymous run only). It opens no pull request and pushes nothing (but to the remove case's scratch origin). A job gets only
 the secrets it declares (`secrets` in the config): `update-vendored` declares
 `CICD_WRITE_TOKEN` and `VENDOR_PAT`, `version-check` declares
 `CICD_WRITE_TOKEN` (so `check-bump` can push a missing bump), `real-install`
