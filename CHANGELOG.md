@@ -1,5 +1,9 @@
 # Changelog
 
+## [Unreleased]
+
+- **A pull request that updates several vendors requests auto-merge when every one of them allows it.** Before, only a run that updated one vendor read `automerge`; the pull request of a run that updated several (`all` on `chore/install-vendors`, the normal weekly update whenever more than one tool was released) never requested auto-merge, whatever the configs said. Now one rule decides for one vendor and for several: auto-merge is requested when every vendor the pull request changes has `"automerge": true`, and not when any one has it `false` or unset; a vendor the run skipped or found current does not count. The description says which in one line (`**Auto-merge:** requested: ...` or `**Auto-merge:** not requested: <vendors> do(es) not allow it ...`). A refused request (the host does not allow auto-merge) leaves the pull request open and the run successful, and is now printed instead of ignored silently. A removal (`.vendored/remove --pr`) still never requests it. Branch names, titles, the rest of the body and the token rules are unchanged.
+
 ## [0.3.0] - 2026-11-29
 
 **git-vendored reads labels and overrides itself; git-deps is retired.** On 2026-11-29 the owner decided to fold labels and install-at-a-ref into git-vendored and retire git-deps (`mangimangi/git-dev`, decision "fold labels and install-at-a-ref into git-vendored, retire git-deps"). What 0.2.0 to 0.2.3 did only in a repository with git-deps installed is now unconditional, and nothing needs to be installed for it.
