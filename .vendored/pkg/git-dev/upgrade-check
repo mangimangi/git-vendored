@@ -26,12 +26,9 @@ import urllib.parse
 from pathlib import Path
 
 # Kept equal to git-dev's VERSION (a test compares them).
-VERSION = "0.2.0"
+VERSION = "0.2.1"
 
-# git-deps is retired (git-vendored 0.3.0 reads labels and overrides
-# itself); it stays a tool a baseline may name, so that a repository which
-# still has it installed is proven to upgrade cleanly. Nothing runs it.
-TOOLS = ("git-vendored", "git-semver", "git-cicd", "git-host", "git-deps")
+TOOLS = ("git-vendored", "git-semver", "git-cicd", "git-host")
 REQUIRED_TOOLS = ("git-vendored", "git-semver", "git-cicd")
 BASELINES_ENV = "UPGRADE_CHECK_BASELINES"
 
@@ -206,7 +203,7 @@ def load_baselines(path):
     A version is 'latest' (the newest release, resolved at run time),
     'previous' (the release before the newest, resolved at run time) or
     X.Y.Z. Every baseline names git-vendored, git-semver and git-cicd, and
-    may name git-host and git-deps; every tool it names has a source. A
+    may name git-host; every tool it names has a source. A
     baseline may say "registered": true (git-vendored is registered after
     the start).
     """
