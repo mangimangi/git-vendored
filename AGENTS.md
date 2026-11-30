@@ -58,26 +58,27 @@ and `templates/remove-vendored.sh` as `.vendored/pkg/git-vendored/jobs.json`,
 protected). A repository takes them with an include line whose limit gives
 each job `CICD_WRITE_TOKEN` (README, "The jobs git-vendored ships");
 `tests/test_shipped_jobs.py` validates the file with git-cicd's own
-validation. No git-vendored command reads them. This repository still runs
-its own `ci/update-vendored.sh` and `ci/remove-vendored.sh` (the sources of
-the shipped scripts; a fix goes into both) until a release that ships them
-is installed here.
+validation. No git-vendored command reads them. This repository takes them
+the same way, from its installed copy (`.vendored/pkg/git-vendored/`, never
+`templates/`): an include line in `.vendored/configs/git-cicd.json` beside
+git-dev's, each job limited to `CICD_WRITE_TOKEN`. It has no script of its
+own for either job; the shipped ones are tested by
+`tests/bats/shipped-*.bats`.
 
 Release, vendor update, vendor removal and vendor validation are git-cicd jobs too
 (`.vendored/configs/git-cicd.json`): `release` (runs on merge to `main`;
 `.vendored/pkg/git-semver/release` tags the landed commit `v<VERSION>` and
 creates the GitHub release, or does nothing if that version is tagged; it
 pushes nothing to `main`),
-`update-vendored` (started, never scheduled: the workspace's roll-out job in
-`mangimangi/git-dev` starts it with `git-cicd start update-vendored` when a
-newer release exists, or a person starts it by hand, on `main`;
-`ci/update-vendored.sh` runs
-`.vendored/install <vendor> --version <version> --pr --deps=install`,
-`GH_TOKEN` from `CICD_WRITE_TOKEN`, else the deprecated `VENDOR_PAT`,
-when set; an update that changes only git-vendored, git-semver, git-cicd
+`update-vendored` (included from git-vendored; started, never scheduled: the
+workspace's roll-out job in `mangimangi/git-dev` starts it with
+`git-cicd start update-vendored` when a newer release exists, or a person
+starts it by hand, on `main`; `.vendored/pkg/git-vendored/update-vendored.sh`
+runs `.vendored/install <vendor> --version <version> --pr --deps=install`,
+`GH_TOKEN` from `CICD_WRITE_TOKEN` when set; an update that changes only git-vendored, git-semver, git-cicd
 and git-dev merges by itself on a green verdict, since their registries in
-`.vendored/manifests/` say `"automerge": true`), `remove-vendored` (manual
-only; `ci/remove-vendored.sh` runs `.vendored/remove <vendor> --pr` with
+`.vendored/manifests/` say `"automerge": true`), `remove-vendored` (included from
+git-vendored; manual only; `.vendored/pkg/git-vendored/remove-vendored.sh` runs `.vendored/remove <vendor> --pr` with
 the required `vendor` input and `CICD_WRITE_TOKEN`; the owner merges the
 removal pull request) and `validate` (manual only;
 `ci/validate.sh` runs `validate <repo> --version <version>`). The
@@ -118,9 +119,9 @@ it. It runs once without a token and once with `GH_TOKEN` from
 `CICD_WRITE_TOKEN` when the secret is present (a fork's pull request has
 none: anonymous run only). It opens no pull request and pushes nothing
 (but to the remove case's scratch origin). A job gets only
-the secrets it declares (`secrets` in the config): `update-vendored` declares
-`CICD_WRITE_TOKEN` and `VENDOR_PAT`, `remove-vendored` declares
-`CICD_WRITE_TOKEN`, `version-check` declares
+the secrets it declares (`secrets` in the config or the included file):
+`update-vendored` and `remove-vendored` declare `CICD_WRITE_TOKEN` (the
+include line's limit), `version-check` declares
 `CICD_WRITE_TOKEN` (so `check-bump` can push a missing bump), `real-install`
 declares `CICD_WRITE_TOKEN` (for its token run); the check-only
 jobs (`test`, `real-install`, `vendor-check`, `version-check`) say `"manual": false` and no
@@ -177,7 +178,7 @@ tripwire one first on `PATH` and one installed as the vendor git-deps).
 `install.sh`, `templates/lib/vendor-helpers.sh` and the `ci/` scripts have
 bats tests under `tests/bats/` (`install.bats`, `vendor-helpers.bats`,
 `ci-setup.bats`, `ci-test.bats`, `ci-vendor-check.bats`,
-`ci-update-vendored.bats`, `ci-remove-vendored.bats`, `ci-validate.bats`,
+`ci-validate.bats`,
 `ci-real-install.bats`, and `shipped-update-vendored.bats`,
 `shipped-remove-vendored.bats` for the shipped step scripts). `ci/test.sh` runs
 them after pytest, and a failing bats test fails the `test` job. They stub

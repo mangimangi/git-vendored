@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.3] - 2026-11-30
+
+### Changed
+- gv-7078: take update-vendored and remove-vendored from the installed git-vendored (#186)
+- chore: install git-cicd v0.5.1, git-vendored v0.3.2 (#185)
+- chore: remove git-deps (#184)
+
 ## [0.3.2] - 2026-11-29
 
 ### Changed
