@@ -333,7 +333,6 @@ jobs:
           HEAD_SHA: ${{ github.sha }}
           GITHUB_TOKEN: ${{ github.token }}
           CICD_WRITE_TOKEN: ${{ secrets.CICD_WRITE_TOKEN }}
-          VENDOR_PAT: ${{ secrets.VENDOR_PAT }}
         run: |
           mkdir -p "$RUNNER_TEMP/git-cicd"
           python3 .vendored/pkg/git-cicd/git-cicd run-job update-vendored --trigger=manual --target="$BRANCH" \
