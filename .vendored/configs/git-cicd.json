@@ -65,41 +65,6 @@
       "branches": ["main"],
       "steps": [".vendored/pkg/git-semver/release"]
     },
-    "update-vendored": {
-      "name": "Update Vendored",
-      "on": [],
-      "branches": ["main"],
-      "inputs": {
-        "vendor": {
-          "description": "Vendor to update, or all",
-          "default": "all"
-        },
-        "version": {
-          "description": "Version to install (default: latest)",
-          "default": "latest"
-        },
-        "private": {
-          "description": "Vendor repo is private (only needed when adding a new vendor)",
-          "choices": ["false", "true"],
-          "default": "false"
-        }
-      },
-      "secrets": ["CICD_WRITE_TOKEN", "VENDOR_PAT"],
-      "steps": ["ci/update-vendored.sh"]
-    },
-    "remove-vendored": {
-      "name": "Remove Vendored",
-      "on": [],
-      "branches": ["main"],
-      "inputs": {
-        "vendor": {
-          "description": "Vendor to remove",
-          "required": true
-        }
-      },
-      "secrets": ["CICD_WRITE_TOKEN"],
-      "steps": ["ci/remove-vendored.sh"]
-    },
     "validate": {
       "name": "Validate Vendor",
       "on": [],
@@ -120,6 +85,12 @@
   "include": [{
     "path": ".vendored/pkg/git-dev/jobs.json",
     "jobs": {"upgrade-check": {}}
+  }, {
+    "path": ".vendored/pkg/git-vendored/jobs.json",
+    "jobs": {
+      "update-vendored": {"secrets": ["CICD_WRITE_TOKEN"]},
+      "remove-vendored": {"secrets": ["CICD_WRITE_TOKEN"]}
+    }
   }],
   "needs_nothing": [
     "LICENSE",
