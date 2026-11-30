@@ -70,7 +70,8 @@
 # It is the one setting of this file that names something of the runner.
 #
 # One runner job where it can be. The platform bills every runner job
-# rounded up to a whole minute, so the first job, `decide`, does the whole
+# rounded up to a whole minute, so the first job, `Checks / git-cicd:run`
+# (id `decide`), does the whole
 # run when it can: it posts the pending verdict, decides, then runs every
 # needed job that HOLDS NOTHING - declares no secret (`secrets`) and no
 # permission beyond this trigger's default (below) - one after another in
@@ -111,11 +112,20 @@
 # an environment variable or through decide's decisions file, never spliced
 # into a command.
 #
-# Rows: `Decide / git-cicd:decide` is the runner job that decides, runs the
-# jobs that hold nothing and, without a job of its own, reports; the jobs it
-# ran are rows of its report (the job summary and the status description),
-# not checks. A group's runner job is its own row (the job's row for a
-# group of one), and `Report / git-cicd:report` reports when there is one.
+# Names (the runner adapter's; the tool's rows keep `<name> / <repo>:<job>`):
+# `Checks / git-cicd:run` is the first runner job: it decides, runs the jobs
+# that hold nothing and, without a job of its own, reports and posts the
+# verdict. Its id stays `decide` (`needs: decide` and `needs.decide.outputs`
+# name it; the run's page shows only the name). Its steps are named for
+# what each does, in the order they run; the config's jobs all run in one
+# step, `Run the config's jobs (each in its own log group)`, because which
+# jobs a run needs is not known when this file is generated: each job's
+# output is a log group named by its row, closed by its result line, and
+# the jobs it ran are rows of its report (the job summary and the status
+# description), not checks. A group's runner job is its own row (the job's
+# row for a group of one), and `Report / git-cicd:report` reports when
+# there is one. A job's name is never the thing to require: require the
+# commit status `Verdict / git-cicd:verdict`.
 #
 # Permissions: `contents: read` at the top level. A job that runs the
 # config's scripts gets this trigger's default, `contents: write` and
@@ -141,7 +151,7 @@
 # of the run, and failure when the report did not run to the end - unless an
 # open pull request has that commit as its head. Then the pull request's Open
 # run owns the status, and this run's verdict is the check of the job that
-# reported (`Decide / git-cicd:decide`, or `Report / git-cicd:report` when
+# reported (`Checks / git-cicd:run`, or `Report / git-cicd:report` when
 # there is one), which fails on a FAILED verdict, and its job summary.
 
 name: __NAME__
@@ -155,7 +165,7 @@ permissions:
 
 jobs:
   decide:
-    name: Decide / git-cicd:decide
+    name: Checks / git-cicd:run
     runs-on: __RUNNER__
     permissions:
       contents: write
@@ -166,7 +176,7 @@ jobs:
       own: ${{ steps.decide.outputs.own }}
       own_any: ${{ steps.decide.outputs.own_any }}
     steps:
-      - name: Set the Verdict / git-cicd:verdict status to pending
+      - name: Mark the verdict pending
         env:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.sha }}
@@ -183,7 +193,7 @@ jobs:
             -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID" \
             --silent
 
-      - name: Wait for earlier Merge and Manual runs on this branch
+      - name: Wait for earlier runs on this branch to finish
         env:
           GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ github.ref_name }}
@@ -199,13 +209,13 @@ jobs:
             sleep 20
           done
 
-      - name: Checkout repository
+      - name: Check out the commit
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Read the role of the person who started the run
+      - name: Read the starter's role
         id: role
         env:
           GH_TOKEN: ${{ github.token }}
@@ -237,7 +247,7 @@ jobs:
             --head="$HEAD_SHA" --json > "$RUNNER_TEMP/git-cicd/decisions.json"
           cat "$RUNNER_TEMP/git-cicd/decisions.json"
 
-      - name: Run the jobs that hold nothing
+      - name: Run the config's jobs (each in its own log group)
         env:
           CICD_MANUAL_FORM: ${{ toJSON(inputs) }}
           GITHUB_TOKEN: ${{ github.token }}
@@ -254,12 +264,12 @@ jobs:
           path: ${{ runner.temp }}/git-cicd
           if-no-files-found: ignore
 
-      - name: Verify the workflows match the config
+      - name: Check the workflows match the config
         if: always() && steps.decide.outputs.own_any != 'true'
         continue-on-error: true
         run: python3 __TOOL__ verify
 
-      - name: Report
+      - name: Write the report
         if: always() && steps.decide.outputs.own_any != 'true'
         run: |
           mkdir -p "$RUNNER_TEMP/git-cicd/results"
@@ -268,7 +278,7 @@ jobs:
             --results="$RUNNER_TEMP/git-cicd/results" \
             --verdict-out="$RUNNER_TEMP/git-cicd/verdict.txt"
 
-      - name: Set the Verdict / git-cicd:verdict status
+      - name: Post the verdict
         if: always() && steps.decide.outputs.own_any != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
@@ -277,12 +287,12 @@ jobs:
           OPEN_PRS="$(gh api "repos/$GITHUB_REPOSITORY/commits/$HEAD_SHA/pulls" \
             --jq '[.[] | select(.state == "open" and .head.sha == env.HEAD_SHA)] | length')"
           if [ "$OPEN_PRS" != "0" ]; then
-            echo "an open pull request has $HEAD_SHA as its head: its Open run sets the Verdict / git-cicd:verdict status; this run's verdict is the Decide / git-cicd:decide check"
+            echo "an open pull request has $HEAD_SHA as its head: its Open run sets the Verdict / git-cicd:verdict status; this run's verdict is the Checks / git-cicd:run check"
             exit 0
           fi
           VERDICT="$RUNNER_TEMP/git-cicd/verdict.txt"
           STATE=failure
-          DESCRIPTION="FAILED - the report did not run to the end (see the Decide / git-cicd:decide job)"
+          DESCRIPTION="FAILED - the report did not run to the end (see the Checks / git-cicd:run job)"
           if [ -s "$VERDICT" ]; then
             STATE="$(sed -n 1p "$VERDICT")"
             DESCRIPTION="$(sed -n 2p "$VERDICT")"
@@ -301,13 +311,13 @@ jobs:
     permissions:
 __PERMISSIONS__
     steps:
-      - name: Checkout repository
+      - name: Check out the commit
         uses: actions/checkout@v4
         with:
           fetch-depth: 0
           fetch-tags: true
 
-      - name: Run job
+      - name: Run __JOB__ (its own log group)
         env:
           CICD_MANUAL_FORM: ${{ toJSON(inputs) }}
           BRANCH: ${{ github.ref_name }}
@@ -320,7 +330,7 @@ __SECRETS__
             --source="$BRANCH" --base="$HEAD_SHA" --head="$HEAD_SHA" \
             --setup --log-groups --result="$RUNNER_TEMP/git-cicd/result.json"
 
-      - name: Upload result
+      - name: Upload its result
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -338,7 +348,7 @@ __SECRETS__
       statuses: write
       pull-requests: read
     steps:
-      - name: Checkout repository
+      - name: Check out the commit
         uses: actions/checkout@v4
         with:
           ref: ${{ github.sha }}
@@ -349,11 +359,11 @@ __SECRETS__
         with:
           path: ${{ runner.temp }}/git-cicd/artifacts
 
-      - name: Verify the workflows match the config
+      - name: Check the workflows match the config
         continue-on-error: true
         run: python3 __TOOL__ verify
 
-      - name: Report
+      - name: Write the report
         run: |
           DIR="$RUNNER_TEMP/git-cicd/artifacts"
           mkdir -p "$DIR"
@@ -361,7 +371,7 @@ __SECRETS__
             --decisions="$DIR/git-cicd-shared/decisions.json" \
             --results="$DIR" --verdict-out="$RUNNER_TEMP/git-cicd/verdict.txt"
 
-      - name: Set the Verdict / git-cicd:verdict status
+      - name: Post the verdict
         if: always()
         env:
           GH_TOKEN: ${{ github.token }}

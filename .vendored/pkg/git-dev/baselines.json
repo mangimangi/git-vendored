@@ -3,8 +3,7 @@
     "git-vendored": {"source": "https://github.com/mangimangi/git-vendored"},
     "git-semver": {"source": "https://github.com/mangimangi/git-semver"},
     "git-cicd": {"source": "https://github.com/mangimangi/git-cicd"},
-    "git-host": {"source": "https://github.com/mangimangi/git-host"},
-    "git-deps": {"source": "https://github.com/mangimangi/git-deps"}
+    "git-host": {"source": "https://github.com/mangimangi/git-host"}
   },
   "baselines": {
     "released": {
@@ -19,13 +18,6 @@
       "git-semver": "previous",
       "git-cicd": "previous",
       "git-host": "previous",
-      "registered": true
-    },
-    "tools-2026-11-29": {
-      "git-vendored": "0.2.3",
-      "git-semver": "0.5.0",
-      "git-cicd": "0.4.2",
-      "git-deps": "0.2.0",
       "registered": true
     },
     "tools-2026-11-28": {

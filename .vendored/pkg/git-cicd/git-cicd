@@ -63,7 +63,8 @@ TEMPLATE_DIR = os.path.join("templates", "workflows")
 
 # The commit status a reader waits on, named `<name> / <owner>:<job>` like
 # every row (git-cicd's own rows, in the templates, are
-# `Decide / git-cicd:decide` and `Report / git-cicd:report`).
+# `Checks / git-cicd:run` and `Report / git-cicd:report`; the first job's
+# id stays `decide`, which `needs:` and `needs.decide.outputs` name).
 VERDICT_STATUS = "Verdict / git-cicd:verdict"
 
 TRIGGERS = ("open", "merge", "cron")
@@ -1499,6 +1500,48 @@ def secret_notes(absent):
 
 
 OUTPUT_TAIL_LINES = 20  # the lines of a failed step's output the report shows
+# Besides its last lines, the report shows up to OUTPUT_MARKER_LINES earlier
+# lines of a failed step's output that carry a failure: a line that starts
+# with one of OUTPUT_MARKER_PREFIXES or contains one of OUTPUT_MARKER_TEXTS
+# (pytest's and bats' failure lines), so a failure followed by many passing
+# lines is still shown.
+OUTPUT_MARKER_LINES = 10
+OUTPUT_MARKER_PREFIXES = ("FAILED ", "ERROR ", "E   ", "not ok ")
+OUTPUT_MARKER_TEXTS = ("Traceback (most recent call last)", "AssertionError")
+OUTPUT_ELISION = "..."
+
+
+def is_failure_line(line):
+    """Whether a line of a step's output carries a failure."""
+    return (line.startswith(OUTPUT_MARKER_PREFIXES)
+            or any(t in line for t in OUTPUT_MARKER_TEXTS))
+
+
+class _Excerpt:
+    """The excerpt of a step's output the report shows: up to
+    OUTPUT_MARKER_LINES failure lines that fell out of the last
+    OUTPUT_TAIL_LINES, in output order, then "..." when lines between them
+    and the last lines were skipped, then the last lines. Output with no
+    such line shows only its last lines."""
+
+    def __init__(self):
+        self.tail = collections.deque()  # (index, line)
+        self.marked = []                 # (index, line), out of the tail
+        self.count = 0
+
+    def add(self, line):
+        self.tail.append((self.count, line))
+        self.count += 1
+        if len(self.tail) > OUTPUT_TAIL_LINES:
+            index, old = self.tail.popleft()
+            if len(self.marked) < OUTPUT_MARKER_LINES and is_failure_line(old):
+                self.marked.append((index, old))
+
+    def lines(self):
+        out = [line for _, line in self.marked]
+        if self.marked and self.tail[0][0] > self.marked[-1][0] + 1:
+            out.append(OUTPUT_ELISION)
+        return out + [line for _, line in self.tail]
 
 
 def redact(text, env):
@@ -1513,12 +1556,13 @@ def redact(text, env):
 
 def _run_script(argv, root, env, header):
     """Run one script directly (list argv, no shell), streaming its output
-    (stdout and stderr, in order) and keeping its last lines. Return
-    (exit_code or None, error or None, seconds, last lines)."""
+    (stdout and stderr, in order) and keeping the excerpt the report shows
+    (_Excerpt). Return (exit_code or None, error or None, seconds, excerpt
+    lines)."""
     print(f"==> git-cicd: {header}", flush=True)
     sys.stderr.flush()
     start = time.monotonic()
-    tail = collections.deque(maxlen=OUTPUT_TAIL_LINES)
+    excerpt = _Excerpt()
     try:
         proc = subprocess.Popen(argv, cwd=root, env=env,
                                 stdout=subprocess.PIPE,
@@ -1534,11 +1578,11 @@ def _run_script(argv, root, env, header):
                 out.flush()
             else:  # a text stream without a buffer (a StringIO)
                 sys.stdout.write(line.decode("utf-8", "replace"))
-            tail.append(line.decode("utf-8", "replace").rstrip("\r\n"))
+            excerpt.add(line.decode("utf-8", "replace").rstrip("\r\n"))
         proc.stdout.close()
         code, error = proc.wait(), None
     seconds = round(time.monotonic() - start, 3)
-    return code, error, seconds, [redact(t, env) for t in tail]
+    return code, error, seconds, [redact(t, env) for t in excerpt.lines()]
 
 
 def run_job(config, root, name, facts, setup=False, files=None):
@@ -1694,6 +1738,16 @@ def log_group(config, root, name):
     return f"::group::{name}"
 
 
+def close_log_group(result):
+    """Close a job's log group: its result line (result and time) is the
+    group's last line, so the group closes on it; the caller prints it once
+    more after the group, so a collapsed group still shows it. A job that
+    could not start (no result) closes its group all the same."""
+    if result is not None:
+        print(result_line(result), flush=True)
+    print("::endgroup::", flush=True)
+
+
 def run_jobs(config, root, decision, results_dir, setup=False,
              log_groups=False):
     """Run every needed job that holds nothing (shared_runs), one after
@@ -1724,7 +1778,7 @@ def run_jobs(config, root, decision, results_dir, setup=False,
             json.dump(result, f, indent=2)
             f.write("\n")
         if log_groups:
-            print("::endgroup::", flush=True)
+            close_log_group(result)
         print(result_line(result), flush=True)
         results.append(result)
     return results
@@ -1896,8 +1950,8 @@ def form_block(config, name):
 RUN_JOB_RE = re.compile(r"\n  run:\n.*?(?=\n  verdict:\n)", re.S)
 REPORT_JOB_RE = re.compile(r"\n  verdict:\n.*\Z", re.S)
 OWN_NEEDS = "__OWN_NEEDS__"
-RUN_STEP = "      - name: Run job\n"
-UPLOAD_STEP = "      - name: Upload result\n        if: always()\n"
+RUN_STEP = "      - name: Run __JOB__ (its own log group)\n"
+UPLOAD_STEP = "      - name: Upload its result\n        if: always()\n"
 
 
 # YAML words a plain scalar would not read as the string
@@ -1945,7 +1999,7 @@ def _member_steps(steps, trigger, name, grouped):
                   f"['{name}'], matrix.branch)" if trigger == "cron"
                   else _own_condition(name))
         text = text.replace(RUN_STEP, (
-            f"      - name: Run job {name}\n"
+            f"      - name: Run {name} (its own log group)\n"
             f"        if: ${{{{ !cancelled() && {needed} }}}}\n"), 1)
         text = text.replace(UPLOAD_STEP, (
             f"      - name: Upload the result of {name}\n"
@@ -2585,7 +2639,8 @@ def format_report(rows, verdict, workflow_text, setup_note=False,
             lines.append("    setup skipped (pass --setup to run it)")
         lines += [f"    {note}" for note in r.get("notes", ())]
         if r["state"] != "passed" and r.get("output"):
-            lines.append("    the last lines of its output:")
+            lines.append("    the lines of its output that carry the failure, "
+                         "and its last lines:")
             lines += [f"    | {line}" for line in r["output"]]
     lines += [f"  {note}" for note in notes]
     lines.append(workflow_text)
@@ -2607,7 +2662,7 @@ def _md_code(text):
     return f"{fence}{pad}{text}{pad}{fence}"
 
 
-RUNNER_TEXT = {"decide": "Decide / git-cicd:decide",
+RUNNER_TEXT = {"decide": "Checks / git-cicd:run",
                "own": "its own runner job"}
 
 
@@ -2623,8 +2678,8 @@ def _md_block(lines):
 def format_markdown(rows, verdict, workflow_text, setup_note=False,
                     header="git-cicd report", notes=()):
     """The job summary: one row per job with its state, time, the runner job
-    it ran in and the detail; then, for each job that failed, the last lines
-    of its output."""
+    it ran in and the detail; then, for each job that failed, the lines of
+    its output that carry the failure and its last lines."""
     word = verdict.split(" ", 1)[0]
     lines = [f"## {VERDICT_STATUS}: {word}", "", f"**{_md(verdict)}**", "",
              _md(header), "",
@@ -2654,7 +2709,8 @@ def format_markdown(rows, verdict, workflow_text, setup_note=False,
             lines += ["", f"### {_md_code(r['display'])} {r['state']}", "",
                       f"{_md(r['detail'])}."]
             if r.get("output"):
-                lines += ["", "The last lines of its output:", ""]
+                lines += ["", "The lines of its output that carry the "
+                          "failure, and its last lines:", ""]
                 lines += _md_block(r["output"])
     lines += ["", f"Workflow: {_md(workflow_text)}", ""]
     return "\n".join(lines)
@@ -3227,12 +3283,13 @@ def cmd_run_job(args, root):
     config = load_config(root, args.config)
     if args.log_groups:
         print(log_group(config, root, args.job), flush=True)
+    result = None
     try:
         result = run_job(config, root, args.job, facts_from_args(args),
                          setup=args.setup)
     finally:
         if args.log_groups:
-            print("::endgroup::", flush=True)
+            close_log_group(result)
     print(result_line(result), flush=True)
     if args.result:
         with open(args.result, "w", encoding="utf-8") as f:
@@ -3437,7 +3494,9 @@ def build_parser():
                    help="write the job's result JSON to PATH")
     p.add_argument("--log-groups", action="store_true",
                    help="put the job's output in a collapsible log group "
-                        "named by its row (::group:: ... ::endgroup::)")
+                        "named by its row (::group:: ... ::endgroup::), "
+                        "closed by the job's result line, which is printed "
+                        "again after the group")
 
     p = add("run-jobs", cmd_run_jobs,
             "run every needed job that declares no secret and no permission "
@@ -3452,7 +3511,9 @@ def build_parser():
                    help="run each job's setup script first")
     p.add_argument("--log-groups", action="store_true",
                    help="put each job's output in a collapsible log group "
-                        "named by its row (::group:: ... ::endgroup::)")
+                        "named by its row (::group:: ... ::endgroup::), "
+                        "closed by the job's result line, which is printed "
+                        "again after the group")
 
     add("generate", cmd_generate,
         f"write {GENERATED_PATTERN} from the config, and remove every "
