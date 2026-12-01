@@ -64,3 +64,10 @@ run_validate() { run env PATH="$BIN" "$@" bash "$ROOT/ci/validate.sh"; }
     run_validate CICD_INPUT_REPO=owner/tool STUB_VALIDATE_STATUS=1
     [ "$status" -eq 1 ]
 }
+
+@test "a package address arrives verbatim as one argument" {
+    run_validate CICD_INPUT_REPO=owner/suite:git-semver CICD_INPUT_VERSION=v0.6.0
+    [ "$status" -eq 0 ]
+    [ "$(head -n 1 "$STUB_LOG")" = "python3 [validate] [owner/suite:git-semver] [--version] [v0.6.0]" ]
+    logged "argc=4"
+}

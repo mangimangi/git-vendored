@@ -24,7 +24,8 @@ Options:
                 Refused, with nothing changed, when the working tree is not
                 clean, HEAD is not on a branch, the branch already exists
                 (locally or on origin), no write token is set, or
-                GIT_DEPS_OVERRIDES is set. If the push or the pull request
+                VENDORED_OVERRIDES (or its old name GIT_DEPS_OVERRIDES)
+                is set. If the push or the pull request
                 call fails, the starting branch is checked out again with
                 the working tree as it was, and the failure is printed.
 
@@ -33,7 +34,8 @@ Environment (--pr):
                        through GIT_CONFIG_*, never in argv, output or
                        .git/config) and opens the pull request (GH_TOKEN for
                        gh), so that its checks run. As .vendored/install --pr.
-    VENDOR_PAT       - Deprecated: read when CICD_WRITE_TOKEN is unset.
+    VENDOR_PAT       - Old name of CICD_WRITE_TOKEN: read when that is
+                       unset, said once on stderr.
 """
 
 import argparse
@@ -63,18 +65,62 @@ REMOVE_BRANCH_PREFIX = "chore/remove-"
 
 WRITE_TOKEN_ENV = "CICD_WRITE_TOKEN"
 LEGACY_TOKEN_ENV = "VENDOR_PAT"
-OVERRIDES_ENV = "GIT_DEPS_OVERRIDES"
+OVERRIDES_ENV = "VENDORED_OVERRIDES"
+OLD_OVERRIDES_ENV = "GIT_DEPS_OVERRIDES"
 WORKFLOWS_DIR = ".github/workflows/"
+_OLD_NAMES_SAID = set()
+
+
+def old_name_notice(old, new, where=""):
+    """Say once a run, on stderr, that the old name `old` was read.
+
+    Renamed variables and files are read under their old name for one
+    release; the first time one is found this way the new name is given.
+    """
+    if (old, new) in _OLD_NAMES_SAID:
+        return
+    _OLD_NAMES_SAID.add((old, new))
+    print(f"git-vendored: {old}{where} is the old name of {new}; it is "
+          f"still read for this release: use {new} instead", file=sys.stderr)
+
+
+def _legacy_token(new):
+    """VENDOR_PAT's value; when it is used, said once naming `new`."""
+    token = os.environ.get(LEGACY_TOKEN_ENV, "")
+    if token:
+        old_name_notice(LEGACY_TOKEN_ENV, new)
+    return token
+
 
 def write_token():
     """Token that may propose changes: CICD_WRITE_TOKEN, else VENDOR_PAT."""
     return (os.environ.get(WRITE_TOKEN_ENV, "")
-            or os.environ.get(LEGACY_TOKEN_ENV, ""))
+            or _legacy_token(WRITE_TOKEN_ENV))
+
+
+def overrides_names_set():
+    """The override variables that have a value: new name first."""
+    return [name for name in (OVERRIDES_ENV, OLD_OVERRIDES_ENV)
+            if os.environ.get(name, "").strip()]
+
+
+def overrides_value():
+    """(name, value) of the override variable this run reads.
+
+    VENDORED_OVERRIDES when it has a value; else GIT_DEPS_OVERRIDES when it
+    has one (its old name, said once on stderr); else (VENDORED_OVERRIDES,
+    ""). An empty value is no value.
+    """
+    names = overrides_names_set()
+    if names == [OLD_OVERRIDES_ENV]:
+        old_name_notice(OLD_OVERRIDES_ENV, OVERRIDES_ENV)
+    name = names[0] if names else OVERRIDES_ENV
+    return name, os.environ.get(name, "")
 
 
 def overrides_set():
-    """True when GIT_DEPS_OVERRIDES has a value (empty is no value)."""
-    return bool(os.environ.get(OVERRIDES_ENV, "").strip())
+    """True when an override variable has a value (empty is no value)."""
+    return bool(overrides_value()[1].strip())
 
 
 def staged_workflow_files():
@@ -349,6 +395,7 @@ def get_files_to_remove(vendor_name):
         os.path.join(MANIFESTS_DIR, f"{vendor_name}.deps"),
         os.path.join(MANIFESTS_DIR, f"{vendor_name}.schema"),
         os.path.join(MANIFESTS_DIR, f"{vendor_name}.registry"),
+        os.path.join(MANIFESTS_DIR, f"{vendor_name}.post-installed"),
     ]
     shared = get_shared_files(vendor_name)
     return ([f for f in manifest_files if f not in shared]
@@ -433,10 +480,13 @@ def prepare_pr(vendor):
     """
     branch = f"{REMOVE_BRANCH_PREFIX}{vendor}"
     if overrides_set():
-        _refuse(f"--pr is refused while {OVERRIDES_ENV} is set: an override "
+        names = overrides_names_set()
+        shown = " and ".join(names)
+        verb = "are" if len(names) > 1 else "is"
+        _refuse(f"--pr is refused while {shown} {verb} set: an override "
                 "is for a test workspace, and nothing made under one is "
                 "proposed in a pull request.",
-                f"Unset {OVERRIDES_ENV} to open a pull request.")
+                f"Unset {shown} to open a pull request.")
     token = write_token()
     if not token:
         _refuse(f"--pr needs a write token: set {WRITE_TOKEN_ENV} (a token "

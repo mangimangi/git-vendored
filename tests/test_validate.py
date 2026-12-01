@@ -34,20 +34,43 @@ val = _import_validate()
 # ── Tests: get_auth_token ────────────────────────────────────────────────
 
 class TestGetAuthToken:
-    def test_prefers_gh_token(self, monkeypatch):
-        monkeypatch.setenv("GH_TOKEN", "gh-tok")
-        monkeypatch.setenv("GITHUB_TOKEN", "github-tok")
-        assert val.get_auth_token() == "gh-tok"
+    # The installer's order (README, "Tokens"): private names, then public.
+    @pytest.mark.parametrize("env, expected", [
+        ({"GH_TOKEN": "gh-tok"}, "gh-tok"),
+        ({"GH_TOKEN": "gh-tok", "GITHUB_TOKEN": "github-tok"}, "github-tok"),
+        ({"VENDOR_PAT": "o", "GITHUB_TOKEN": "github-tok"}, "o"),
+        ({"CICD_WRITE_TOKEN": "w", "VENDOR_PAT": "o"}, "w"),
+        ({"CICD_READ_TOKEN": "r", "CICD_WRITE_TOKEN": "w", "VENDOR_PAT": "o",
+          "GITHUB_TOKEN": "github-tok", "GH_TOKEN": "gh-tok"}, "r"),
+        ({"CICD_READ_TOKEN": "", "GITHUB_TOKEN": "", "GH_TOKEN": "gh-tok"},
+         "gh-tok"),
+    ])
+    def test_token_order(self, monkeypatch, env, expected):
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        assert val.get_auth_token() == expected
 
-    def test_falls_back_to_github_token(self, monkeypatch):
-        monkeypatch.delenv("GH_TOKEN", raising=False)
-        monkeypatch.setenv("GITHUB_TOKEN", "github-tok")
-        assert val.get_auth_token() == "github-tok"
-
-    def test_returns_none_when_no_token(self, monkeypatch):
-        monkeypatch.delenv("GH_TOKEN", raising=False)
-        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    def test_returns_none_when_no_token(self):
         assert val.get_auth_token() is None
+
+    def test_only_new_read_name(self, monkeypatch, capsys):
+        monkeypatch.setenv("CICD_READ_TOKEN", "r")
+        assert val.get_auth_token() == "r"
+        assert capsys.readouterr().err == ""
+
+    def test_only_old_name_works_and_is_said_once(self, monkeypatch, capsys):
+        monkeypatch.setenv("VENDOR_PAT", "o")
+        assert val.get_auth_token() == "o"
+        assert val.get_auth_token() == "o"
+        assert capsys.readouterr().err.splitlines() == [
+            "git-vendored: VENDOR_PAT is the old name of CICD_READ_TOKEN; it "
+            "is still read for this release: use CICD_READ_TOKEN instead"]
+
+    def test_both_new_wins(self, monkeypatch, capsys):
+        monkeypatch.setenv("VENDOR_PAT", "o")
+        monkeypatch.setenv("CICD_READ_TOKEN", "r")
+        assert val.get_auth_token() == "r"
+        assert capsys.readouterr().err == ""
 
 
 # ── Tests: ValidationResult ──────────────────────────────────────────────
@@ -545,11 +568,10 @@ class TestTokenSelection:
                     "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"):
                 monkeypatch.delenv(key)
 
-    def test_gh_token_wins_and_goes_to_git_as_header(self, vendor_repo,
-                                                     monkeypatch, capsys):
+    def test_gh_token_goes_to_git_as_header(self, vendor_repo,
+                                            monkeypatch, capsys):
         repo = _vendor(vendor_repo)
         monkeypatch.setenv("GH_TOKEN", "gh-tok")
-        monkeypatch.setenv("GITHUB_TOKEN", "github-tok")
         calls = self._envs(monkeypatch)
         assert val.validate(repo.url) == 0
         git_calls = [(c, k) for c, k in calls if c[0] == "git" and "-C" not in c]
@@ -583,3 +605,87 @@ class TestTokenSelection:
         assert not any("Authorization" in value
                        for env in envs for key, value in env.items()
                        if key.startswith("GIT_CONFIG_VALUE_"))
+
+
+# ── Tests: a package of a repository (gv-38d8.5) ────────────────────────
+
+PACKAGE_SCRIPT = (
+    "#!/bin/bash\n"
+    "set -euo pipefail\n"
+    "[ \"$VENDOR_PACKAGE\" = pkg ] || exit 7\n"
+    "[ \"$VENDOR_REF\" = pkg/v2.0.0 ] || exit 8\n"
+    "[ \"$VENDOR_INSTALL_DIR\" = .vendored/pkg/pkg ] || exit 9\n"
+    "source \"$VENDOR_LIB\"\n"
+    "fetch_file tool \"$VENDOR_INSTALL_DIR/tool\" +x\n"
+)
+
+
+def _suite(vendor_repo, with_installer=True):
+    """Root vendor at v1.0.0 and package pkg at pkg/v1.0.0, pkg/v2.0.0."""
+    repo = vendor_repo("suite")
+    repo.write("install.sh", GOOD_SCRIPT)
+    repo.write("tool", "root\n")
+    repo.write("pkg/tool", "package\n")
+    if with_installer:
+        repo.write("pkg/install.sh", PACKAGE_SCRIPT.replace("v2.0.0",
+                                                            "v1.0.0"))
+    repo.commit("one")
+    repo.tag("v1.0.0")
+    repo.tag("pkg/v1.0.0")
+    if with_installer:
+        repo.write("pkg/install.sh", PACKAGE_SCRIPT)
+    repo.write("pkg/tool", "package 2\n")
+    repo.commit("two")
+    repo.tag("pkg/v2.0.0")
+    return repo
+
+
+class TestValidatePackage:
+    def test_package_passes(self, vendor_repo, capsys):
+        repo = _suite(vendor_repo)
+        assert val.validate(f"{repo.url}:pkg") == 0, capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert f"Validating vendor contract: {repo.url}:pkg" in out
+        assert "  [PASS] install.sh exists (pkg/install.sh)" in out
+        assert "  [PASS] Version resolvable (2.0.0)" in out
+        assert "Result: PASS (8/8 checks passed)" in out
+
+    @pytest.mark.parametrize("version", ["1.0.0", "v1.0.0"])
+    def test_package_named_version(self, vendor_repo, capsys, version):
+        repo = _suite(vendor_repo)
+        assert val.validate(f"{repo.url}:pkg", version) == 0, \
+            capsys.readouterr().out
+        assert "  [PASS] Version resolvable (1.0.0)" in capsys.readouterr().out
+
+    def test_root_of_the_same_repository_is_unaffected(self, vendor_repo,
+                                                       capsys):
+        repo = _suite(vendor_repo)
+        assert val.validate(repo.url) == 0, capsys.readouterr().out
+        assert "  [PASS] Version resolvable (1.0.0)" in capsys.readouterr().out
+
+    def test_package_without_install_sh_fails_naming_it(self, vendor_repo,
+                                                        capsys):
+        repo = _suite(vendor_repo, with_installer=False)
+        assert val.validate(f"{repo.url}:pkg") == 1
+        out = capsys.readouterr().out
+        assert (f"  [FAIL] install.sh exists -- no pkg/install.sh for "
+                f"package pkg of {repo.url}") in out
+
+    def test_package_without_tags_fails_naming_the_series(self, vendor_repo,
+                                                          capsys):
+        repo = _suite(vendor_repo)
+        assert val.validate(f"{repo.url}:other") == 1
+        out = capsys.readouterr().out
+        assert "no version tags found in the series other/vX.Y.Z" in out
+
+    def test_invalid_address(self, capsys):
+        assert val.validate("owner/repo:-x") == 1
+        assert "Invalid vendor address" in capsys.readouterr().out
+
+    def test_root_dry_run_clears_vendor_package(self, vendor_repo, capsys,
+                                                monkeypatch):
+        monkeypatch.setenv("VENDOR_PACKAGE", "pkg")
+        repo = _vendor(vendor_repo, script=GOOD_SCRIPT.replace(
+            "#!/bin/bash\n", "#!/bin/bash\n[ -z \"${VENDOR_PACKAGE+x}\" ] "
+            "|| exit 5\n"))
+        assert val.validate(repo.url) == 0, capsys.readouterr().out

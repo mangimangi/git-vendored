@@ -85,8 +85,8 @@ removal pull request) and `validate` (manual only;
 `real-install` job (pull requests, same paths as `test`; `ci/real-install.sh`)
 is the only check that reaches the network: in a scratch repository under
 the CI checkout (with the checkout's `http.*.extraheader` copied in) it
-runs eight cases, each in its own scratch; none installs git-deps for this
-commit's code to use (labels and overrides are its own). Four bootstrap
+runs seven cases, each in its own scratch; none installs git-deps or reads
+its repository (labels and overrides are this commit's code's own). Four bootstrap
 this commit's code with `install.sh`: `install` (installs
 `mangimangi/git-semver` 0.1.2 through git, updates it to 0.2.0, runs
 `.vendored/check`; nothing says labels were not consulted), `labelled`
@@ -100,12 +100,10 @@ with `.vendored/remove` on `chore/remove-git-semver`: `.vendored/check`
 passes as on that branch and fails as on another; then, back on the
 starting branch, `.vendored/remove git-semver --pr` against a scratch bare
 origin with `gh` stubbed, the only part replaced: the pushed branch is one
-commit and passes `.vendored/check`, the call is into the starting branch). The other four start
-from a released, registered git-vendored and run `all`: `legacy` from 0.2.3
-with git-deps 0.2.0 and git-semver installed, to this commit (overridden to
-the checkout's HEAD), then with the installed git-deps and one on `PATH`
-replaced by tripwires installs again and must never run them; `upgrade`
-from the newest release to this commit (overridden with
+commit and passes `.vendored/check`, the call is into the starting branch). The other three start
+from a released, registered git-vendored and run `all`: `upgrade`
+from the newest release, with git-semver 0.1.2 installed (it sorts before
+git-vendored), to this commit (overridden with
 `GIT_DEPS_OVERRIDES` to the checkout's HEAD; it must end at that sha, with
 this checkout's installer and the sha reported), `first` from 0.1.0 to the
 newest release (while that is 0.2.0, which cannot be reached from a
