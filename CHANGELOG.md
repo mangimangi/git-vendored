@@ -31,7 +31,11 @@
 
 ### For vendor authors
 
+- gv-38d8.1: **A vendor can be a package of a repository.** A registry carries a new vendor-owned field `package` beside `repo` (absent for a repository's root vendor). A `_vendor` block that ships `package` (or another `repo`) is taken on update like any vendor-owned field, so a vendor can move to being a package of another repository through an ordinary update; a block that names the same `repo` and no `package` keeps the one registered.
+
 ### For repository owners
+
+- gv-38d8.1: **A vendor is addressed as `owner/repo:package`.** `owner/repo:package` (or `<url>:package`) names one package of a repository; `owner/repo` (or a URL) still names the repository's root vendor. The package is what follows a colon after the last `/`, so `git@github.com:owner/repo:package` and `https://host/owner/repo.git:package` parse and `git@github.com:owner/repo` has no package. A package name is `[A-Za-z0-9][A-Za-z0-9._-]*`; anything else after that colon is refused. The address form is only how a vendor is typed (the command line, the `vendor` input of `update-vendored`); the registry stores `repo` and `package`. A package vendor's default name is the package's. Two packages of one repository, or a package and the root vendor, are separate vendors; the same package added again under another `--name` is refused, naming both. `.vendored/feedback` shows a vendor's package.
 
 - gv-38d8.7: **`install-vendored.yml` no longer runs input text as shell.** The workflow's `vendor`, `version` and `private` inputs reach the `Run vendored install` step through `env:` (`INPUT_VENDOR`, `INPUT_VERSION`, `INPUT_PRIVATE`) and are used as quoted shell variables, so a value such as `x"; echo INJECTED; "` reaches `.vendored/install` as one argument instead of being run. Unset inputs still mean `all` and `latest`; `private: true` still adds `--private`. A test fails if any shipped workflow template puts a `${{ inputs.… }}` expression inside a `run:` script. A repository that installed the old template gets the fixed one with its next git-vendored update.
 

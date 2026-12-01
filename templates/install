@@ -98,6 +98,7 @@ import contextlib
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -113,15 +114,15 @@ MANIFESTS_DIR = ".vendored/manifests"
 MULTI_VENDOR_INSTALL_BRANCH = "chore/install-vendors"
 
 # Registry fields managed by the framework (stored under _vendor key)
-REGISTRY_FIELDS = {"repo", "install_branch", "protected", "allowed",
-                   "private", "automerge", "dogfood", "dependency_mode",
-                   "support"}
+REGISTRY_FIELDS = {"repo", "package", "install_branch", "protected",
+                   "allowed", "private", "automerge", "dogfood",
+                   "dependency_mode", "support"}
 
 # Registry fields the vendor owns: replaced by what the installed version
 # ships on every install (add or update). They describe the vendor's files
 # and identity.
-VENDOR_OWNED_FIELDS = {"repo", "install_branch", "protected", "allowed",
-                       "dogfood", "support"}
+VENDOR_OWNED_FIELDS = {"repo", "package", "install_branch", "protected",
+                       "allowed", "dogfood", "support"}
 
 # Registry fields the consuming repository owns: its own choices about auth,
 # merging and dependencies. An update keeps them as they are.
@@ -345,12 +346,58 @@ def vendor_git_url(repo):
     return repo
 
 
-def vendor_name_for(repo):
-    """Default vendor name: the last path component, `.git` stripped.
+# A package's name: a tag prefix (<name>/vX.Y.Z), a directory
+# (<name>/install.sh) and a vendor name, so safe in all three.
+PACKAGE_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*\Z")
 
-    owner/tool, https://host/team/tool.git, git@host:team/tool.git and
-    file:///srv/git/tool all give `tool`.
+
+class AddressError(ValueError):
+    """An address whose package part is not a valid package name."""
+
+
+def parse_address(text):
+    """Split a vendor address into (repo, package), package None for root.
+
+    `owner/repo:package` (or `<url>:package`) names one package of a
+    repository; `owner/repo` (or a URL) names the repository's root vendor.
+    The package is what follows a colon that comes after the last `/`, so
+    `git@github.com:owner/repo:package` and
+    `https://host/owner/repo.git:package` parse, while the scp-style colon
+    of `git@github.com:owner/repo` (and of `git@host:repo`, which has no
+    `/` at all) is never read as one. The single place an address is split:
+    a registry stores the two parts as `repo` and `package`. Raises
+    AddressError when the part after that colon is not a package name
+    (`[A-Za-z0-9][A-Za-z0-9._-]*`).
     """
+    slash = text.rfind("/")
+    if slash < 0:
+        return text, None
+    colon = text.find(":", slash + 1)
+    if colon < 0:
+        return text, None
+    repo, package = text[:colon], text[colon + 1:]
+    if not PACKAGE_NAME_RE.match(package):
+        raise AddressError(
+            f"{package!r} after the ':' of {text!r} is not a package name "
+            "(letters, digits, '.', '_', '-', starting with a letter or "
+            "digit)")
+    return repo, package
+
+
+def format_address(repo, package=None):
+    """The address of a vendor as it is typed: repo, or repo:package."""
+    return f"{repo}:{package}" if package else repo
+
+
+def vendor_name_for(repo, package=None):
+    """Default vendor name: the package's, else the repository's.
+
+    For a package vendor it is the package's name. Otherwise the last path
+    component, `.git` stripped: owner/tool, https://host/team/tool.git,
+    git@host:team/tool.git and file:///srv/git/tool all give `tool`.
+    """
+    if package:
+        return package
     name = repo.rstrip("/").split("/")[-1].split(":")[-1]
     if name.endswith(".git"):
         name = name[:-4]
@@ -1293,8 +1340,17 @@ def refresh_registry(vendor_name, old_registry, snapshot):
         return old_registry
 
     registry = {k: v for k, v in shipped.items() if k in VENDOR_OWNED_FIELDS}
-    if "repo" not in registry and "repo" in old_registry:
-        registry["repo"] = old_registry["repo"]
+    # The vendor's identity, (repo, package): a block that names no repo
+    # keeps both; one that names the same repo and no package keeps the
+    # package (an installer need not repeat it); one that names another
+    # repo, or ships a package, moves the vendor there.
+    if "repo" not in registry:
+        for k in ("repo", "package"):
+            if k in old_registry and k not in registry:
+                registry[k] = old_registry[k]
+    elif ("package" not in registry and "package" in old_registry
+          and registry["repo"] == old_registry.get("repo")):
+        registry["package"] = old_registry["package"]
     for k in REPO_OWNED_FIELDS:
         if k in old_registry:
             registry[k] = old_registry[k]
@@ -1306,17 +1362,22 @@ def refresh_registry(vendor_name, old_registry, snapshot):
 
 def install_new_vendor(repo, version, token, name=None, deps_mode=None,
                        installing_set=None, private=False,
-                       allow_labelled=False):
-    """First-time add: pre-validate, run install.sh, post-validate."""
+                       allow_labelled=False, package=None):
+    """First-time add: pre-validate, run install.sh, post-validate.
+
+    `package` names a package of `repo` (owner/repo:package); None is the
+    repository's root vendor.
+    """
     if not name:
-        name = vendor_name_for(repo)
+        name = vendor_name_for(repo, package)
     if installing_set is None:
         installing_set = []
-    if repo in installing_set:
-        chain = " -> ".join(installing_set) + " -> " + repo
+    address = format_address(repo, package)
+    if address in installing_set:
+        chain = " -> ".join(installing_set) + " -> " + address
         print(f"::error::Circular dependency detected: {chain}")
         sys.exit(1)
-    installing_set.append(repo)
+    installing_set.append(address)
 
     # Pre-validate: the version's tag, then that tag has an installer
     resolved = resolve_version(repo, repo, version, token,
@@ -1325,11 +1386,12 @@ def install_new_vendor(repo, version, token, name=None, deps_mode=None,
                       by_commit=bool(resolved.override)) as checkout:
         check_install_sh(checkout, repo)
         return _add_from_checkout(repo, resolved, token, name, deps_mode,
-                                  installing_set, private, checkout)
+                                  installing_set, private, checkout,
+                                  package=package)
 
 
 def _add_from_checkout(repo, resolved, token, name, deps_mode,
-                       installing_set, private, checkout):
+                       installing_set, private, checkout, package=None):
     """The add path once the vendor is fetched at the resolved tag."""
     resolved_version = resolved.version
     ref = resolved.tag
@@ -1349,9 +1411,13 @@ def _add_from_checkout(repo, resolved, token, name, deps_mode,
         print("Use .vendored/install <vendor> to update existing vendors.")
         sys.exit(1)
 
+    # One vendor per (repo, package): two packages of one repository, or a
+    # package and the repository's root vendor, are separate vendors.
     for vname, vcfg in vendors.items():
-        if vcfg.get("repo") == repo:
-            print(f"::error::Vendor '{vname}' already registered for {repo}.")
+        if vcfg.get("repo") == repo and vcfg.get("package") == package:
+            print(f"::error::Vendor '{vname}' already registered for "
+                  f"{format_address(repo, package)}; it cannot be added "
+                  f"again as '{name}'.")
             print("Use .vendored/install <vendor> to update existing vendors.")
             sys.exit(1)
 
@@ -1359,7 +1425,7 @@ def _add_from_checkout(repo, resolved, token, name, deps_mode,
     before_vendors = dict(vendors)
 
     # Run install.sh (no vendor_config for new vendors — they don't have one yet)
-    print(f"Adding {repo} "
+    print(f"Adding {format_address(repo, package)} "
           f"{resolved.override or 'v' + resolved_version}...")
     manifest_files = download_and_run_install(repo, resolved_version, token,
                                               vendor_name=name,
@@ -1394,12 +1460,14 @@ def _add_from_checkout(repo, resolved, token, name, deps_mode,
     # already knows (repo, manifest files, vendor name).
     if new_key is None:
         # install.sh wrote no config — derive vendor name from repo
-        new_key = name if name else vendor_name_for(repo)
+        new_key = name if name else vendor_name_for(repo, package)
         new_entry = {}
 
     # Fill in missing registry fields
     if "repo" not in new_entry:
         new_entry["repo"] = repo
+    if package and "package" not in new_entry:
+        new_entry["package"] = package
     if "install_branch" not in new_entry:
         new_entry["install_branch"] = f"chore/install-{new_key}"
     if "protected" not in new_entry:
@@ -1444,6 +1512,8 @@ def _add_from_checkout(repo, resolved, token, name, deps_mode,
 
     print(f"\nAdded vendor: {new_key}")
     print(f"  repo: {new_entry['repo']}")
+    if new_entry.get("package"):
+        print(f"  package: {new_entry['package']}")
     print(f"  version: {recorded_version(resolved)}")
     if manifest_files:
         print(f"  manifest: {len(manifest_files)} files")
@@ -1478,11 +1548,12 @@ def install_existing_vendor(vendor_name, vendor_config, requested_version,
         print(f"::error::Vendor '{vendor_name}' has no repo in its registry "
               f"(.vendored/manifests/{vendor_name}.registry)")
         sys.exit(1)
-    if repo in installing_set:
-        chain = " -> ".join(installing_set) + " -> " + repo
+    address = format_address(repo, vendor_config.get("package"))
+    if address in installing_set:
+        chain = " -> ".join(installing_set) + " -> " + address
         print(f"::error::Circular dependency detected: {chain}")
         sys.exit(1)
-    installing_set.append(repo)
+    installing_set.append(address)
 
     token = get_auth_token(vendor_config)
     resolved = resolve_version(vendor_name, repo, requested_version, token,
@@ -2278,6 +2349,10 @@ def validate_target(target):
         return "it is empty"
     if any(c.isspace() for c in target):
         return "it contains whitespace"
+    try:
+        target, _ = parse_address(target)
+    except AddressError as e:
+        return str(e)
     if _is_url(target):
         if not vendor_name_for(target):
             return "the URL names no repository"
@@ -2293,28 +2368,42 @@ def validate_target(target):
     return None
 
 
-def registered_vendor_for_repo(repo, vendors, name=None):
-    """Return the registered vendor name for `repo`, or None.
+def registered_vendor_for_repo(repo, vendors, name=None, package=None):
+    """Return the registered vendor name for (`repo`, `package`), or None.
 
-    A vendor whose registry `repo` is `repo` matches. Exits with an error
-    when the name the add path would use (--name or the repo's basename)
-    is registered for a different repo.
+    A vendor whose registry `repo` is `repo` and whose `package` is
+    `package` (both absent for a root vendor) matches. Exits with an error
+    when --name names another vendor than the one registered for it (the
+    same package cannot be added twice), or when the name the add path
+    would use (--name, the package's name or the repo's basename) is
+    registered for a different repo or package.
     """
+    address = format_address(repo, package)
     for vname, vcfg in vendors.items():
-        if vcfg.get("repo") == repo:
+        if vcfg.get("repo") == repo and vcfg.get("package") == package:
+            if name and name != vname:
+                print(f"::error::Vendor '{vname}' is already registered "
+                      f"for {address}; it cannot be added again as "
+                      f"'{name}'.")
+                print(f"Use .vendored/install {vname} to update it.")
+                sys.exit(1)
             return vname
-    key = name or vendor_name_for(repo)
+    key = name or vendor_name_for(repo, package)
     if key in vendors:
-        other = vendors[key].get("repo", "(no repo recorded)")
+        other = format_address(vendors[key].get("repo", "(no repo recorded)"),
+                               vendors[key].get("package"))
         print(f"::error::Vendor '{key}' is already registered for {other}, "
-              f"not {repo}.")
+              f"not {address}.")
         print("Use --name <name> to add it under another name.")
         sys.exit(1)
     return None
 
 
 def _is_repo_spec(arg):
-    """Check if an argument names a repository: owner/repo or a git URL."""
+    """Check if an argument names a repository: owner/repo or a git URL.
+
+    Either may carry a package (owner/repo:package, <url>:package).
+    """
     if arg.startswith("-"):
         return False
     return "/" in arg or _is_url(arg)
@@ -2357,7 +2446,8 @@ def unregistered_git_vendored(vendors):
         return None
     ours = _repo_key(GIT_VENDORED_REGISTRY["repo"])
     for vcfg in vendors.values():
-        if _repo_key(vcfg.get("repo")) == ours:
+        # A package of that repository is another vendor, not git-vendored.
+        if _repo_key(vcfg.get("repo")) == ours and not vcfg.get("package"):
             return None
     return dict(GIT_VENDORED_REGISTRY)
 
@@ -2429,7 +2519,8 @@ def main():
     )
     parser.add_argument(
         "target", nargs="?", default=None,
-        help='git URL or owner/repo (new vendor), vendor name, or "all"'
+        help='git URL or owner/repo, either optionally :package (new '
+             'vendor), vendor name, or "all"'
     )
     parser.add_argument(
         "--version", default="latest",
@@ -2495,8 +2586,11 @@ def _run_vendors(args, vendors, registered_name, gv_registry):
     if _is_repo_spec(target):
         if registered_name:
             return [(registered_name, vendors[registered_name])]
-        return [(args.name or vendor_name_for(target),
-                 {"repo": target, "private": bool(args.private)})]
+        repo, package = parse_address(target)
+        vendor_config = {"repo": repo, "private": bool(args.private)}
+        if package:
+            vendor_config["package"] = package
+        return [(args.name or vendor_name_for(repo, package), vendor_config)]
     if gv_registry:
         return [(GIT_VENDORED, gv_registry)]
     if target in vendors:
@@ -2579,9 +2673,10 @@ def run(args, parser):
         return
 
     registered_name = None
+    repo, package = parse_address(args.target)
     if args.target != "all" and _is_repo_spec(args.target):
-        registered_name = registered_vendor_for_repo(args.target, vendors,
-                                                     args.name)
+        registered_name = registered_vendor_for_repo(repo, vendors,
+                                                     args.name, package)
 
     # An installed git-vendored with no registry or config is treated as
     # registered: `all` and `git-vendored` by name update and register it.
@@ -2653,10 +2748,11 @@ def run(args, parser):
     elif _is_repo_spec(args.target):
         # New vendor (URL or owner/repo) — add path
         token = get_auth_token(private=args.private)
-        result = install_new_vendor(args.target, args.version, token, args.name,
+        result = install_new_vendor(repo, args.version, token, args.name,
                                     deps_mode=args.deps,
                                     private=args.private,
-                                    allow_labelled=args.allow_labelled)
+                                    allow_labelled=args.allow_labelled,
+                                    package=package)
         output_result(result)
         results = [result]
     elif gv_registry:
