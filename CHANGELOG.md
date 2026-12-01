@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.0] - 2026-12-01
+
+### Changed
+- gv-38d8: git-vendored installs a package of a repository by name; two protection defects closed (the entries under [Unreleased], "For vendor authors" and "For repository owners")
+
 ## [0.3.3] - 2026-11-30
 
 ### Changed
@@ -23,6 +28,12 @@
 - chore: install git-cicd v0.5.0, git-semver v0.5.1, git-vendored v0.3.0 (#177)
 
 ## [Unreleased]
+
+### For vendor authors
+
+### For repository owners
+
+- gv-38d8.7: **`install-vendored.yml` no longer runs input text as shell.** The workflow's `vendor`, `version` and `private` inputs reach the `Run vendored install` step through `env:` (`INPUT_VENDOR`, `INPUT_VERSION`, `INPUT_PRIVATE`) and are used as quoted shell variables, so a value such as `x"; echo INJECTED; "` reaches `.vendored/install` as one argument instead of being run. Unset inputs still mean `all` and `latest`; `private: true` still adds `--private`. A test fails if any shipped workflow template puts a `${{ inputs.… }}` expression inside a `run:` script. A repository that installed the old template gets the fixed one with its next git-vendored update.
 
 - **A pull request that updates several vendors requests auto-merge when every one of them allows it.** Before, only a run that updated one vendor read `automerge`; the pull request of a run that updated several (`all` on `chore/install-vendors`, the normal weekly update whenever more than one tool was released) never requested auto-merge, whatever the configs said. Now one rule decides for one vendor and for several: auto-merge is requested when every vendor the pull request changes has `"automerge": true`, and not when any one has it `false` or unset; a vendor the run skipped or found current does not count. The description says which in one line (`**Auto-merge:** requested: ...` or `**Auto-merge:** not requested: <vendors> do(es) not allow it ...`). A refused request (the host does not allow auto-merge) leaves the pull request open and the run successful, and is now printed instead of ignored silently. A removal (`.vendored/remove --pr`) still never requests it. Branch names, titles, the rest of the body and the token rules are unchanged.
 

@@ -71,11 +71,16 @@ jobs:
           CICD_READ_TOKEN: ${{ secrets.CICD_READ_TOKEN || '' }}
           VENDOR_PAT: ${{ secrets.VENDOR_PAT || '' }}
           GH_TOKEN: ${{ secrets.token || secrets.CICD_WRITE_TOKEN || secrets.VENDOR_PAT || github.token }}
+          # Inputs reach the script only as environment variables, never as
+          # shell text: an input's value is data, whatever it contains.
+          INPUT_VENDOR: ${{ inputs.vendor }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_PRIVATE: ${{ inputs.private }}
         run: |
-          VENDOR="${{ inputs.vendor || 'all' }}"
-          VERSION="${{ inputs.version || 'latest' }}"
-          PRIVATE_FLAG=""
-          if [ "${{ inputs.private }}" = "true" ]; then
-            PRIVATE_FLAG="--private"
+          VENDOR="${INPUT_VENDOR:-all}"
+          VERSION="${INPUT_VERSION:-latest}"
+          if [ "${INPUT_PRIVATE:-}" = "true" ]; then
+            python3 .vendored/install "$VENDOR" --version "$VERSION" --pr --deps=install --private
+          else
+            python3 .vendored/install "$VENDOR" --version "$VERSION" --pr --deps=install
           fi
-          python3 .vendored/install "$VENDOR" --version "$VERSION" --pr --deps=install $PRIVATE_FLAG
