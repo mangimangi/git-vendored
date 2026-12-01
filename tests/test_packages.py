@@ -11,13 +11,14 @@ it through a file:// URL; nothing reaches the network.
 import importlib.machinery
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
-from conftest import labels_file, make_suite
+from conftest import PACKAGE_INSTALL_SH, labels_file, make_suite
 
 ROOT = Path(__file__).parent.parent
 
@@ -269,3 +270,272 @@ class TestOverrides:
         assert not inst.override_matches("o/suite:a", "suite", url)
         assert inst.override_matches("a", "a", url, "a")
         assert not inst.override_matches("b", "a", url, "a")
+
+
+# ── installing through <name>/install.sh (gv-38d8.3) ─────────────────────
+
+CHECK = ROOT / "templates" / "check"
+REMOVE = ROOT / "templates" / "remove"
+
+
+def _git(path, *args):
+    result = subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+         "-c", "commit.gpgsign=false", *args],
+        cwd=str(path), capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    return result.stdout.strip()
+
+
+def _commit_on(path, branch, message):
+    _git(path, "checkout", "-q", "-B", branch)
+    _git(path, "add", "-A")
+    _git(path, "commit", "-q", "-m", message)
+
+
+def _check(path):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("GITHUB_HEAD_REF", "GITHUB_BASE_REF",
+                        "CICD_SOURCE_BRANCH")}
+    return subprocess.run([sys.executable, str(CHECK), "--base", "main"],
+                          capture_output=True, text=True, cwd=str(path),
+                          env=env)
+
+
+def _import_remove():
+    filepath = str(REMOVE)
+    loader = importlib.machinery.SourceFileLoader("vendored_remove_pkg",
+                                                  filepath)
+    spec = importlib.util.spec_from_file_location("vendored_remove_pkg",
+                                                  filepath, loader=loader)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["vendored_remove_pkg"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+rem = _import_remove()
+
+
+@pytest.fixture
+def adopter_main(adopter):
+    """The adopter on branch main, with a first commit."""
+    _git(adopter, "checkout", "-q", "-b", "main")
+    _git(adopter, "add", "-A")
+    _git(adopter, "commit", "-q", "-m", "start")
+    return adopter
+
+
+def _installed(adopter, name):
+    pkg = adopter / ".vendored" / "pkg" / name
+    return ((pkg / "tool.sh").read_text().strip(),
+            (pkg / "env.txt").read_text().strip())
+
+
+class TestPackageInstaller:
+    def test_add_update_remove(self, vendor_repo, adopter_main, monkeypatch,
+                               capsys):
+        adopter = adopter_main
+        repo = make_suite(vendor_repo, versions=("1.0.0", "1.1.0"))
+        # add at 1.0.0: a/install.sh runs with the package's env
+        _main(monkeypatch, f"{repo.url}:a", "--version", "1.0.0")
+        assert _installed(adopter, "a") == ("echo a 1.0.0", "a/v1.0.0|a")
+        assert sorted(manifest(adopter, "a", "files").splitlines()) == [
+            ".vendored/pkg/a/env.txt", ".vendored/pkg/a/tool.sh"]
+        assert manifest(adopter, "a", "version") == "1.0.0"
+        assert manifest(adopter, "a", "commit") == repo.rev("a/v1.0.0")
+        reg = json.loads(manifest(adopter, "a", "registry"))
+        assert (reg["repo"], reg["package"]) == (repo.url, "a")
+        _commit_on(adopter, "main", "add a")
+
+        # update to 1.1.0 on its install branch: the check is clean
+        _main(monkeypatch, "a")
+        assert _installed(adopter, "a") == ("echo a 1.1.0", "a/v1.1.0|a")
+        assert manifest(adopter, "a", "version") == "1.1.0"
+        assert manifest(adopter, "a", "commit") == repo.rev("a/v1.1.0")
+        assert json.loads(manifest(adopter, "a", "registry"))["package"] == "a"
+        meta = inst.get_pr_metadata([{"vendor": "a", "old_version": "1.0.0",
+                                      "new_version": "1.1.0",
+                                      "changed": True}])
+        _commit_on(adopter, meta["branch"], meta["title"])
+        check = _check(adopter)
+        assert check.returncode == 0, check.stdout + check.stderr
+        _git(adopter, "checkout", "-q", "main")
+        _git(adopter, "merge", "-q", "--ff-only", meta["branch"])
+
+        # remove by vendor name on chore/remove-a: the check is clean
+        _git(adopter, "checkout", "-q", "-b", "chore/remove-a")
+        monkeypatch.setattr(sys, "argv", ["remove", "a", "--force"])
+        rem.main()
+        for kind in ("files", "version", "commit", "registry"):
+            assert manifest(adopter, "a", kind) is None
+        assert not (adopter / ".vendored" / "pkg" / "a").exists()
+        _git(adopter, "add", "-A")
+        _git(adopter, "commit", "-q", "-m", "remove a")
+        check = _check(adopter)
+        assert check.returncode == 0, check.stdout + check.stderr
+
+    def test_remove_pr_of_a_package(self, vendor_repo, adopter_main,
+                                    monkeypatch, tmp_path):
+        adopter = adopter_main
+        repo = make_suite(vendor_repo)
+        _main(monkeypatch, f"{repo.url}:a")
+        _main(monkeypatch, f"{repo.url}:b")
+        _commit_on(adopter, "main", "add a and b")
+        bare = tmp_path / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", str(bare)], check=True)
+        _git(adopter, "remote", "add", "origin", str(bare))
+        _git(adopter, "push", "-q", "origin", "main")
+        monkeypatch.setenv("CICD_WRITE_TOKEN", "fake-package-remove-token")
+        calls = []
+        real = rem.subprocess.run
+
+        def run(cmd, *args, **kwargs):
+            if cmd[0] == "gh":
+                calls.append(cmd)
+                return subprocess.CompletedProcess(
+                    cmd, 0, "https://github.com/o/r/pull/1\n", "")
+            return real(cmd, *args, **kwargs)
+        monkeypatch.setattr(rem.subprocess, "run", run)
+        monkeypatch.setattr(sys, "argv", ["remove", "a", "--pr"])
+        rem.main()
+        assert calls and calls[0][:3] == ["gh", "pr", "create"]
+        _git(adopter, "checkout", "-q", "chore/remove-a")
+        assert manifest(adopter, "a", "registry") is None
+        assert json.loads(manifest(adopter, "b", "registry"))["package"] == "b"
+        check = _check(adopter)
+        assert check.returncode == 0, check.stdout + check.stderr
+
+    def test_root_vendor_clears_an_inherited_package(
+            self, vendor_repo, adopter, monkeypatch):
+        repo = make_suite(vendor_repo, packages=("a",))
+        monkeypatch.setenv("VENDOR_PACKAGE", "a")
+        _main(monkeypatch, repo.url)
+        assert _installed(adopter, "suite") == ("echo root 1.0.0",
+                                                "v1.0.0|unset")
+
+    def test_package_without_installer(self, vendor_repo, adopter,
+                                       monkeypatch, capsys):
+        repo = make_suite(vendor_repo, packages=("a",))
+        repo.tag("c/v1.0.0")
+        with pytest.raises(SystemExit) as exc_info:
+            _main(monkeypatch, f"{repo.url}:c")
+        assert exc_info.value.code == 1
+        out = capsys.readouterr().out
+        assert f"Repo does not implement git-vendored: {repo.url}:c" in out
+        assert "Expected c/install.sh for package c." in out
+        assert manifest(adopter, "c", "version") is None
+
+    def test_failing_package_installer_is_named(self, vendor_repo, adopter,
+                                                monkeypatch, capsys):
+        repo = make_suite(vendor_repo, packages=("a",))
+        repo.write("a/install.sh", "#!/bin/bash\nexit 3\n")
+        repo.commit("broken")
+        repo.tag("a/v1.1.0")
+        with pytest.raises(SystemExit):
+            _main(monkeypatch, f"{repo.url}:a")
+        assert f"a/install.sh failed for {repo.url}:a (exit 3)" in \
+            capsys.readouterr().out
+
+    def test_deps_and_schema_under_the_package_first(self, vendor_repo,
+                                                     adopter, monkeypatch):
+        repo = make_suite(vendor_repo, packages=("a", "b"))
+        repo.write("a/templates/config.schema", json.dumps({"for": "a"}))
+        repo.write("templates/config.schema", json.dumps({"for": "root"}))
+        repo.commit("schemas")
+        repo.tag("a/v1.1.0")
+        repo.tag("b/v1.1.0")
+        _main(monkeypatch, f"{repo.url}:a")
+        _main(monkeypatch, f"{repo.url}:b")
+        assert json.loads(manifest(adopter, "a", "schema")) == {"for": "a"}
+        assert json.loads(manifest(adopter, "b", "schema")) == {"for": "root"}
+
+
+class TestBareAddress:
+    def test_packages_only_repository_lists_them(self, vendor_repo, adopter,
+                                                 monkeypatch, capsys):
+        repo = make_suite(vendor_repo, root=False)
+        with pytest.raises(SystemExit) as exc_info:
+            _main(monkeypatch, repo.url)
+        assert exc_info.value.code == 1
+        out = capsys.readouterr().out
+        assert (f"::error::{repo.url} has no installer at its root "
+                "(install.sh); it releases packages: a, b") in out
+        assert f"  .vendored/install {repo.url}:a\n" in out
+        assert f"  .vendored/install {repo.url}:b\n" in out
+        assert "has no version tags" not in out
+        assert not (adopter / ".vendored" / "manifests").exists() or \
+            not list((adopter / ".vendored" / "manifests").iterdir())
+
+    def test_root_tags_without_root_installer(self, vendor_repo, adopter,
+                                              monkeypatch, capsys):
+        repo = make_suite(vendor_repo, root=False)
+        repo.tag("v1.0.0")
+        with pytest.raises(SystemExit):
+            _main(monkeypatch, repo.url)
+        out = capsys.readouterr().out
+        assert "it releases packages: a, b" in out
+
+    def test_neither_keeps_todays_errors(self, vendor_repo, adopter,
+                                         monkeypatch, capsys):
+        repo = vendor_repo("empty")
+        repo.write("README", "x\n")
+        repo.commit("one")
+        with pytest.raises(SystemExit):
+            _main(monkeypatch, repo.url)
+        out = capsys.readouterr().out
+        assert "has no version tags (expected tags like v1.0.0)" in out
+        repo.tag("v1.0.0")
+        with pytest.raises(SystemExit):
+            _main(monkeypatch, repo.url)
+        assert "Expected install.sh at repository root." in \
+            capsys.readouterr().out
+
+    def test_package_names(self):
+        tags = {"a/v1.0.0": "", "b/1.2": "", "c/latest": "", "v1.0.0": "",
+                "x/y/v1.0.0": "", "-bad/v1.0.0": ""}
+        assert inst.package_names(tags) == ["a", "b"]
+
+
+class TestPackageDependency:
+    def _consumer(self, vendor_repo, dep):
+        consumer = vendor_repo("consumer")
+        consumer.write("install.sh", PACKAGE_INSTALL_SH)
+        consumer.write("tool.sh", "echo consumer\n")
+        consumer.write("deps.json", json.dumps(dep))
+        consumer.commit("v1")
+        consumer.tag("v1.0.0")
+        return consumer
+
+    @pytest.mark.parametrize("form", ["field", "address"])
+    def test_installed_with_deps_install(self, vendor_repo, adopter,
+                                         monkeypatch, form):
+        suite = make_suite(vendor_repo, packages=("a", "b"))
+        entry = ({"repo": suite.url, "package": "b"} if form == "field"
+                 else {"repo": f"{suite.url}:b"})
+        consumer = self._consumer(vendor_repo, {"b": entry})
+        _main(monkeypatch, consumer.url, "--deps=install")
+        reg = json.loads(manifest(adopter, "b", "registry"))
+        assert (reg["repo"], reg["package"]) == (suite.url, "b")
+        assert _installed(adopter, "b") == ("echo b 1.0.0", "b/v1.0.0|b")
+        assert manifest(adopter, "consumer", "version") == "1.0.0"
+
+    def test_missing_package_dependency_is_named(self, vendor_repo, adopter,
+                                                 monkeypatch, capsys):
+        suite = make_suite(vendor_repo, packages=("b",))
+        consumer = self._consumer(vendor_repo, {"b": {"repo": suite.url,
+                                                      "package": "b"}})
+        with pytest.raises(SystemExit):
+            _main(monkeypatch, consumer.url)
+        out = capsys.readouterr().out
+        assert f"  - b ({suite.url}:b)" in out
+        assert f"Install with: python3 .vendored/install {suite.url}:b" in out
+        _main(monkeypatch, consumer.url, "--deps=warn")
+        assert f"    - b ({suite.url}:b)" in capsys.readouterr().out
+
+    def test_invalid_dependency_address(self, vendor_repo, adopter,
+                                        monkeypatch, capsys):
+        consumer = self._consumer(vendor_repo, {"b": {"repo": "o/r:-x"}})
+        with pytest.raises(SystemExit):
+            _main(monkeypatch, consumer.url, "--deps=install")
+        assert "Dependency 'b':" in capsys.readouterr().out

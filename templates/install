@@ -556,11 +556,66 @@ def fetch_vendor(repo, tag, token, commit=None, by_commit=False):
         shutil.rmtree(checkout, ignore_errors=True)
 
 
-def check_install_sh(checkout, repo):
-    """Verify the vendor has an install.sh at its root at the fetched tag."""
-    if not os.path.isfile(os.path.join(checkout, "install.sh")):
-        print(f"::error::Repo does not implement git-vendored: {repo}")
-        print("Expected install.sh at repository root.")
+def installer_path(package=None):
+    """The vendor's installer in its repository: <package>/install.sh for a
+    package vendor, install.sh at the root for a root vendor."""
+    return f"{package}/install.sh" if package else "install.sh"
+
+
+def package_names(tags):
+    """The packages a repository releases: each <name> of a tag series
+    <name>/vX.Y.Z (a valid package name, one path segment), sorted."""
+    names = set()
+    for tag in tags:
+        name, sep, rest = tag.partition("/")
+        if (sep and PACKAGE_NAME_RE.match(name)
+                and version_tags({rest: ""}) != {}):
+            names.add(name)
+    return sorted(names)
+
+
+def refuse_packages_only(repo, tags):
+    """For a root address of a repository that releases only packages:
+    print the packages found and the form to use, and stop the vendor
+    (VendorUnreadable, exit 1 for a run of one vendor).
+
+    `tags` is the repository's tag -> commit. Returns (does nothing) when
+    no package series is found, so the caller's own error stands. Never
+    installs them.
+    """
+    names = package_names(tags)
+    if not names:
+        return
+    print(f"::error::{repo} has no installer at its root (install.sh); it "
+          f"releases packages: {', '.join(names)}")
+    print("Name the package to install with owner/repo:<package>:")
+    for name in names:
+        print(f"  .vendored/install {format_address(repo, name)}")
+    print("Nothing was installed.")
+    raise VendorUnreadable(f"{repo} releases only packages "
+                           f"({', '.join(names)}); name one")
+
+
+def check_install_sh(checkout, repo, package=None, token=None):
+    """Verify the vendor has its installer at the fetched tag.
+
+    install.sh at the repository's root for a root vendor, <package>/
+    install.sh for a package vendor. A root vendor of a repository that
+    releases only packages is told which (refuse_packages_only).
+    """
+    path = installer_path(package)
+    if not os.path.isfile(os.path.join(checkout, path)):
+        if package is None:
+            # Only a hint: when the tags cannot be listed, today's error.
+            tags, _ = ls_remote(repo, token)
+            if tags:
+                refuse_packages_only(repo, tags)
+        print(f"::error::Repo does not implement git-vendored: "
+              f"{format_address(repo, package)}")
+        if package:
+            print(f"Expected {path} for package {package}.")
+        else:
+            print("Expected install.sh at repository root.")
         sys.exit(1)
 
 
@@ -798,6 +853,8 @@ def resolve_version(vendor_name, repo, requested_version, token, prefix="",
         raise VendorUnreadable(f"version {requested_version} has no tag in "
                                f"{repo}")
     if choice.problem == "no-versions":
+        if not package and not prefix:
+            refuse_packages_only(repo, tags)
         print(f"::error::{repo} has no version tags "
               f"(expected tags like {prefix}v1.0.0)")
         raise VendorUnreadable(f"{repo} has no {prefix}version tags")
@@ -890,20 +947,38 @@ def read_deps(vendor_name):
         return [line.strip() for line in f if line.strip()]
 
 
-def download_deps(checkout):
-    """Read deps.json from a vendor checkout.
+def _package_file(checkout, package, *parts):
+    """A vendor file of the checkout: under <package>/ first for a package
+    vendor, then at the repository's root."""
+    if package:
+        path = os.path.join(checkout, package, *parts)
+        if os.path.isfile(path):
+            return path
+    return os.path.join(checkout, *parts)
+
+
+def _for_package(package):
+    """`package=` for a call that reads a package's files; nothing for a
+    root vendor, so a root vendor's calls are made as they always were."""
+    return {"package": package} if package else {}
+
+
+def download_deps(checkout, package=None):
+    """Read deps.json from a vendor checkout (<package>/deps.json first).
 
     Returns parsed dict or None if no (valid) deps.json exists.
     """
-    return _read_json(os.path.join(checkout, "deps.json"))
+    return _read_json(_package_file(checkout, package, "deps.json"))
 
 
-def download_schema(checkout):
-    """Read templates/config.schema from a vendor checkout.
+def download_schema(checkout, package=None):
+    """Read templates/config.schema from a vendor checkout
+    (<package>/templates/config.schema first).
 
     Returns parsed dict or None if no (valid) schema exists.
     """
-    return _read_json(os.path.join(checkout, "templates", "config.schema"))
+    return _read_json(_package_file(checkout, package, "templates",
+                                    "config.schema"))
 
 
 def write_schema(vendor_name, schema):
@@ -961,8 +1036,7 @@ def resolve_deps(deps, token, mode, installing_set=None, private=False):
     if mode == "warn":
         print("  Warning: missing dependencies:")
         for dep_name, dep_info in missing:
-            repo = dep_info.get("repo", "unknown")
-            print(f"    - {dep_name} ({repo})")
+            print(f"    - {dep_name} ({_dep_address(dep_info)})")
         return
 
     if mode == "install":
@@ -973,6 +1047,7 @@ def resolve_deps(deps, token, mode, installing_set=None, private=False):
             if not dep_repo:
                 print(f"::error::Dependency '{dep_name}' has no repo field")
                 sys.exit(1)
+            dep_repo, dep_package = _dep_target(dep_name, dep_info)
             # Per-dep private field in deps.json, falling back to parent's flag
             dep_private = dep_info.get("private", private)
             dep_token = get_auth_token(private=dep_private) if dep_private != private else token
@@ -981,17 +1056,41 @@ def resolve_deps(deps, token, mode, installing_set=None, private=False):
                                         name=dep_name,
                                         deps_mode="install",
                                         installing_set=installing_set,
-                                        private=dep_private)
+                                        private=dep_private,
+                                        package=dep_package)
             print(f"  Added vendor: {dep_name}")
         return
 
     # mode == "error" (default)
     print("::error::Missing vendor dependencies:")
     for dep_name, dep_info in missing:
-        repo = dep_info.get("repo", "unknown")
-        print(f"  - {dep_name} ({repo})")
-        print(f"    Install with: python3 .vendored/install {repo}")
+        address = _dep_address(dep_info)
+        print(f"  - {dep_name} ({address})")
+        print(f"    Install with: python3 .vendored/install {address}")
     sys.exit(1)
+
+
+def _dep_target(dep_name, dep_info):
+    """(repo, package) of a deps.json entry.
+
+    `repo` may be typed as an address (owner/repo:package); a `package`
+    field names the package too, and wins. Exits on an invalid address.
+    """
+    try:
+        repo, package = parse_address(dep_info["repo"])
+    except AddressError as e:
+        print(f"::error::Dependency '{dep_name}': {e}")
+        sys.exit(1)
+    return repo, dep_info.get("package") or package
+
+
+def _dep_address(dep_info):
+    """A deps.json entry as an address, for messages."""
+    repo = dep_info.get("repo", "unknown")
+    package = dep_info.get("package")
+    if package and not repo.endswith(f":{package}"):
+        return format_address(repo, package)
+    return repo
 
 
 def _get_dep_mode(args_deps, vendor_config):
@@ -1089,10 +1188,15 @@ def get_current_version(vendor_name, vendor_config=None):
 # ── Install execution ─────────────────────────────────────────────────────
 
 def download_and_run_install(repo, version, token, vendor_name=None,
-                             vendor_config=None, checkout=None, ref=None):
+                             vendor_config=None, checkout=None, ref=None,
+                             package=None):
     """Run the vendor's install.sh from its checkout.
 
-    Runs `bash <checkout>/install.sh <version>` in the adopting repository.
+    Runs `bash <checkout>/install.sh <version>` in the adopting repository;
+    for a package vendor `bash <checkout>/<package>/install.sh <version>`,
+    with VENDOR_PACKAGE=<package> and VENDOR_REF its full tag
+    (<package>/vX.Y.Z). VENDOR_CHECKOUT is the repository's root either
+    way; for a root vendor VENDOR_PACKAGE is removed from the environment.
     Sets VENDOR_REPO (the repo as configured), VENDOR_REF (the tag),
     VENDOR_MANIFEST, VENDOR_INSTALL_DIR, VENDOR_LIB and VENDOR_CHECKOUT (the
     checkout's absolute path) for the v2 contract. Still passes version as
@@ -1103,8 +1207,8 @@ def download_and_run_install(repo, version, token, vendor_name=None,
 
     Returns: list of manifest files if install.sh wrote a manifest, else None.
     """
-    ref = ref or f"v{version}"
-    script_path = os.path.join(checkout, "install.sh")
+    ref = ref or f"{package_prefix(package)}v{version}"
+    script_path = os.path.join(checkout, installer_path(package))
 
     # Create a temp file for the manifest
     manifest_fd, manifest_path = tempfile.mkstemp(suffix=".manifest")
@@ -1125,6 +1229,11 @@ def download_and_run_install(repo, version, token, vendor_name=None,
         run_env["VENDOR_REF"] = ref
         run_env["VENDOR_MANIFEST"] = manifest_path
         run_env["VENDOR_CHECKOUT"] = os.path.abspath(checkout)
+        if package:
+            run_env["VENDOR_PACKAGE"] = package
+        else:
+            # An inherited value would send fetch_file into a package dir.
+            run_env.pop("VENDOR_PACKAGE", None)
         if install_dir:
             run_env["VENDOR_INSTALL_DIR"] = install_dir
         # Provide vendor helper library path
@@ -1141,7 +1250,9 @@ def download_and_run_install(repo, version, token, vendor_name=None,
         if run_result.stderr:
             print(run_result.stderr, end="", file=sys.stderr)
         if run_result.returncode != 0:
-            print(f"::error::install.sh failed for {repo} (exit {run_result.returncode})")
+            print(f"::error::{installer_path(package)} failed for "
+                  f"{format_address(repo, package)} "
+                  f"(exit {run_result.returncode})")
             sys.exit(1)
 
         # Read manifest if install.sh wrote one
@@ -1420,7 +1531,7 @@ def install_new_vendor(repo, version, token, name=None, deps_mode=None,
                                name=name, package=package)
     with fetch_vendor(repo, resolved.tag, token, resolved.commit,
                       by_commit=bool(resolved.override)) as checkout:
-        check_install_sh(checkout, repo)
+        check_install_sh(checkout, repo, package, token)
         return _add_from_checkout(repo, resolved, token, name, deps_mode,
                                   installing_set, private, checkout,
                                   package=package)
@@ -1433,7 +1544,7 @@ def _add_from_checkout(repo, resolved, token, name, deps_mode,
     ref = resolved.tag
 
     # Check dependencies
-    deps = download_deps(checkout)
+    deps = download_deps(checkout, **_for_package(package))
     if deps:
         mode = deps_mode if deps_mode is not None else "error"
         resolve_deps(deps, token, mode, installing_set, private=private)
@@ -1466,7 +1577,8 @@ def _add_from_checkout(repo, resolved, token, name, deps_mode,
           "...")
     manifest_files = download_and_run_install(repo, resolved_version, token,
                                               vendor_name=name,
-                                              checkout=checkout, ref=ref)
+                                              checkout=checkout, ref=ref,
+                                              package=package)
 
     # Post-validate: reload config and find new entry
     after_config = load_config()
@@ -1539,7 +1651,7 @@ def _add_from_checkout(repo, resolved, token, name, deps_mode,
         write_deps(new_key, list(deps.keys()))
 
     # Install the schema if the vendor provides one
-    schema = download_schema(checkout)
+    schema = download_schema(checkout, **_for_package(package))
     if schema:
         write_schema(new_key, schema)
 
@@ -1644,10 +1756,10 @@ def install_existing_vendor(vendor_name, vendor_config, requested_version,
     ref = resolved.tag
     with fetch_vendor(repo, ref, token, resolved.commit,
                       by_commit=bool(resolved.override)) as checkout:
-        check_install_sh(checkout, repo)
+        check_install_sh(checkout, repo, package, token)
 
         # Check dependencies for the target version
-        deps = download_deps(checkout)
+        deps = download_deps(checkout, **_for_package(package))
         if deps:
             mode = _get_dep_mode(deps_mode, vendor_config)
             resolve_deps(deps, token, mode, installing_set)
@@ -1659,9 +1771,10 @@ def install_existing_vendor(vendor_name, vendor_config, requested_version,
                                                   token,
                                                   vendor_name=vendor_name,
                                                   vendor_config=vendor_config,
-                                                  checkout=checkout, ref=ref)
+                                                  checkout=checkout, ref=ref,
+                                                  package=package)
         # Read now: the checkout is removed before a re-exec below.
-        schema = download_schema(checkout)
+        schema = download_schema(checkout, **_for_package(package))
 
     # The registry and manifest become those of the installed version.
     # Done before a re-exec so the new coordinator sees them.

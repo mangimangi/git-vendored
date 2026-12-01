@@ -35,7 +35,11 @@
 
 - gv-38d8.2: **A package is released by its own tags, `<name>/vX.Y.Z`, and labelled by them.** For a package vendor every version question uses its series: `latest` is the highest `<name>/vX.Y.Z` no label rules out, `--version X` (or `vX`) is the tag `<name>/vX`, `.vendored/manifests/<vendor>.version` records the bare `X.Y.Z`, and messages print the full tag. The root series still leaves out tags that contain `/`. A label keyed `<name>/vX.Y.Z` rules out that package's version only; a root key (`vX.Y.Z`) never applies to a package, nor a package's key to the root.
 
+- gv-38d8.3: **A package is installed by `<name>/install.sh`.** For package `<name>` the installer is `<name>/install.sh`, run with `VENDOR_CHECKOUT` the repository's root, the new `VENDOR_PACKAGE=<name>` and `VENDOR_REF` the full tag `<name>/vX.Y.Z`; a root vendor's installer runs with `VENDOR_PACKAGE` removed from its environment. `fetch_file` and `fetch_dir` of the helper library resolve a relative path under `<name>/` when `VENDOR_PACKAGE` is set (in the checkout and in the API fallback, which passes the full tag as the ref), so a package's installer is written as a root one is. `<name>/deps.json` and `<name>/templates/config.schema` are read before the root ones. A `deps.json` entry may name a package (`"package"`, or `repo` typed as `owner/repo:package`); `--deps=install` installs it under the entry's name. README "Vendor Contract" describes packages and no longer says a component's tags are ignored.
+
 ### For repository owners
+
+- gv-38d8.3: **`owner/repo` on a repository that releases only packages lists them.** Naming a repository with no root `install.sh` whose tags hold package series (`<name>/vX.Y.Z`, read with git) installs nothing and prints each package as `.vendored/install owner/repo:<name>`. A package vendor is updated and removed (`.vendored/remove <name>`, `--pr`) by its vendor name like any vendor.
 
 - gv-38d8.2: **An override keyed by a repository covers every package installed from it.** A `GIT_DEPS_OVERRIDES` key naming a repository's URL (or owner/repo) installs its root vendor and each of its package vendors at the one ref; a key naming a vendor, or `<repo>:<package>`, covers only that vendor. An override ref that is a package's tag (`<name>/vX.Y.Z`) records the bare `X.Y.Z`.
 

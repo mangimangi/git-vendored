@@ -53,13 +53,16 @@ The two workflows are installed only on this bootstrap install, into a repositor
 ```bash
 python3 .vendored/install owner/repo-name                          # github.com shorthand
 python3 .vendored/install https://git.example.com/team/repo-name.git  # any URL git can fetch
+python3 .vendored/install owner/suite:tool                         # package `tool` of owner/suite
 ```
 
 A vendor is named by a URL git can fetch (`https://`, `ssh://`, `git@host:path`, `file://`) or by the `owner/repo` shorthand, which means that repository on github.com. Its default vendor name is the URL's last path component without `.git`.
 
+**A package of a repository** is named by its address with `:<package>` after it: `owner/repo:package`, or `<url>:package`. The package is what follows a colon that comes after the last `/`, so `git@github.com:owner/repo:tool` and `https://host/owner/repo.git:tool` name package `tool`, while `git@github.com:owner/repo` names the repository's root vendor. A package name is letters, digits, `.`, `_` and `-`, starting with a letter or digit. Package `<name>` is installed by `<name>/install.sh` at a tag of its own series `<name>/vX.Y.Z` (see [Vendor Contract](#vendor-contract)), and its default vendor name is `<name>`. Its registry records `repo` and `package` separately; the combined form is only how it is typed (on the command line, as the `vendor` input of `update-vendored`, in a `deps.json` entry, as an override key). Two packages of one repository, or a package and the repository's root vendor, are separate vendors; the same package added again under another `--name` is refused, naming both. Naming a repository that has no `install.sh` at its root but releases packages (tags `<name>/vX.Y.Z`) installs nothing: the error lists the packages and the `owner/repo:<package>` form to use.
+
 This will:
-1. Resolve the version from the repo's version tags (`git ls-remote --tags`), then fetch the vendor once with git at that tag (a shallow clone into a temporary directory outside the repository, removed afterwards) and verify it has `install.sh` at its root
-2. Run the vendor's `install.sh` from that checkout with `VENDOR_REPO`, `VENDOR_REF`, `VENDOR_MANIFEST`, `VENDOR_INSTALL_DIR` and `VENDOR_CHECKOUT` set; `deps.json` and `templates/config.schema` are read from the same checkout
+1. Resolve the version from the repo's version tags (`git ls-remote --tags`; a package's own series `<name>/vX.Y.Z`), then fetch the vendor once with git at that tag (a shallow clone into a temporary directory outside the repository, removed afterwards) and verify it has `install.sh` at its root (`<name>/install.sh` for a package)
+2. Run the vendor's installer from that checkout with `VENDOR_REPO`, `VENDOR_REF`, `VENDOR_MANIFEST`, `VENDOR_INSTALL_DIR` and `VENDOR_CHECKOUT` set (and `VENDOR_PACKAGE` for a package); `deps.json` and `templates/config.schema` are read from the same checkout (under `<name>/` first for a package)
 3. Read the manifest output and store it at `.vendored/manifests/<vendor>.files`
 4. Store the version at `.vendored/manifests/<vendor>.version` and the commit its tag points at at `.vendored/manifests/<vendor>.commit`
 
@@ -211,6 +214,8 @@ CICD_WRITE_TOKEN=<token> python3 .vendored/remove my-vendor --pr
 
 From the current commit it creates `chore/remove-my-vendor`, makes one commit holding exactly the removal, pushes the branch to `origin` and opens a pull request into the branch it started from, prints the pull request's URL, and checks the starting branch out again. It implies `--force` (no prompt). The token rules, the push and the pull request call are those of `.vendored/install --pr`: the write token (`CICD_WRITE_TOKEN`, else the deprecated `VENDOR_PAT`) pushes the branch (sent as an HTTP header for `origin`, never printed or written to `.git/config`) and opens the pull request, so its checks run; workflow files the vendor's manifest lists are removed in the same commit, and if the token may not write workflows the push is retried without them and the pull request lists them, as install does. The pull request says what was removed (the vendor, its version and commit as recorded, the number of files) and that the vendor check accepts it on this branch. **Auto-merge is never requested**, whatever the vendor's `automerge` says: the repository's owner merges a removal.
 
+A package vendor is removed the same way, by its vendor name (`.vendored/remove <name>`, `--pr` on `chore/remove-<name>`); the other packages of its repository are other vendors and stay.
+
 `--pr` refuses, with nothing changed, when the vendor is not installed or has no manifest, the working tree is not clean, `HEAD` is not on a branch, `chore/remove-<vendor>` exists already (here or on `origin`), there is no write token, or `GIT_DEPS_OVERRIDES` is set. If the push or the pull request call fails, the starting branch is checked out again with the working tree as it was, and the failure is printed. Without `--pr` the command only changes the working tree; commit that on `chore/remove-<vendor>` by hand:
 
 ```bash
@@ -300,7 +305,15 @@ Each vendor has its own config file at `.vendored/configs/<vendor>.json`:
 A vendor is a git repository, on any host git can fetch from, that has:
 
 1. **`install.sh` at repo root** — receives context via environment variables, copies its files from the checkout (`VENDOR_CHECKOUT`, e.g. with the `$VENDOR_LIB` helpers) or downloads them, and writes a manifest
-2. **Version tags** — the vendor's versions are its version tags (`vX.Y.Z` or `X.Y.Z`, numeric parts), as `git ls-remote --tags` lists them; `latest` is the highest of them by version order (so `0.0.10` is above `0.0.9`). Tags that are not versions (such as `latest`) and a component's tags (`<subdir>/vX.Y.Z`, a separate series) are ignored. An explicit `--version X` installs tag `vX`, else `X`; a version with no tag is an error
+2. **Version tags** — the vendor's versions are its version tags (`vX.Y.Z` or `X.Y.Z`, numeric parts), as `git ls-remote --tags` lists them; `latest` is the highest of them by version order (so `0.0.10` is above `0.0.9`). Tags that are not versions (such as `latest`) and tags that contain `/` (a package's series, below) are not the root vendor's versions. An explicit `--version X` (or `vX`) installs tag `vX`, else `X`; a version with no tag is an error
+
+A repository can also release **packages**, each a vendor of its own, addressed as `owner/repo:<name>` (see [Adding a Vendor](#adding-a-vendor)). By convention, for package `<name>`:
+
+1. **`<name>/install.sh`** is its installer, run with `VENDOR_CHECKOUT` the repository's root (not `<name>/`), `VENDOR_PACKAGE=<name>` and `VENDOR_REF` the full tag `<name>/vX.Y.Z`. The helpers `fetch_file` and `fetch_dir` resolve a relative path under `<name>/` when `VENDOR_PACKAGE` is set, so a package's installer is written as a root one is (`fetch_file tool.sh ...` copies `<name>/tool.sh`).
+2. **Its versions are the tags `<name>/vX.Y.Z`** (or `<name>/X.Y.Z`), a series of its own: `latest` is the highest of that series, `--version X` (or `vX`) is the tag `<name>/vX`, and `.vendored/manifests/<vendor>.version` records the bare `X.Y.Z`. Labels for it are keyed by the full tag (`<name>/vX.Y.Z`); a root key never applies to a package, nor the reverse.
+3. **`<name>/deps.json` and `<name>/templates/config.schema`** are read first; when a package has none, the repository's root ones are read.
+
+A repository may have a root vendor and packages, or packages only. A root vendor's installer runs with `VENDOR_PACKAGE` removed from its environment.
 
 ### Environment Variables
 
@@ -309,10 +322,11 @@ A vendor is a git repository, on any host git can fetch from, that has:
 | Env var | Purpose |
 |---------|---------|
 | `VENDOR_REPO` | The vendor's repository as configured (a git URL or `owner/repo`) |
-| `VENDOR_REF` | The version's tag, which `VENDOR_CHECKOUT` is checked out at |
+| `VENDOR_REF` | The version's tag, which `VENDOR_CHECKOUT` is checked out at (a package's full tag, `<name>/vX.Y.Z`) |
+| `VENDOR_PACKAGE` | The package's name, for a package vendor; unset for a root vendor |
 | `VENDOR_MANIFEST` | Path to write the file manifest to |
 | `VENDOR_INSTALL_DIR` | Target directory for vendor files (e.g., `.vendored/pkg/<vendor>`) |
-| `VENDOR_CHECKOUT` | Absolute path of the vendor fetched with git at `VENDOR_REF` (removed after the install) |
+| `VENDOR_CHECKOUT` | Absolute path of the vendor fetched with git at `VENDOR_REF` (removed after the install); the repository's root, also for a package |
 | `VENDOR_LIB` | Path of the helper library (`fetch_file`, `fetch_dir`), when installed |
 | `GH_TOKEN` | Auth token (when available), for an installer that downloads by itself |
 
@@ -342,7 +356,7 @@ On every install, add or update, the registry is that of the installed version:
 
 | Owned by | Fields | On an update |
 |----------|--------|--------------|
-| the vendor | `repo`, `install_branch`, `protected`, `allowed`, `dogfood`, `support` | replaced by what the installed version ships; a field it no longer ships is removed (`repo` keeps its old value if missing) |
+| the vendor | `repo`, `package`, `install_branch`, `protected`, `allowed`, `dogfood`, `support` | replaced by what the installed version ships; a field it no longer ships is removed (`repo` and `package` keep their old values if `repo` is missing; `package` keeps its old value if the same `repo` is shipped without it) |
 | the repository | `private`, `automerge`, `dependency_mode` | kept as they are |
 
 The repository's own `.vendored/configs/<vendor>.json` is never overwritten: its keys keep their values (a key `install.sh` adds is kept). If the installed version ships no registry at all, the existing one is kept unchanged. So when a vendor changes which files it allows (git-cicd v0.0.4 allows `.github/workflows/git-cicd-*.yml` where v0.0.2 allowed `.github/workflows/git-cicd.yml`), `.vendored/check` uses the new rules as soon as the install is merged.
@@ -362,7 +376,8 @@ Each key is the dependency's vendor name, and the value is an object with:
 
 | Field | Required | Description |
 |-------|----------|-------------|
-| `repo` | yes | A git URL of the dependency, or the `owner/name` shorthand for github.com |
+| `repo` | yes | A git URL of the dependency, or the `owner/name` shorthand for github.com; may be typed as an address with a package, `owner/name:package` |
+| `package` | no | The package of `repo` the dependency is (installed by `<package>/install.sh`, under the vendor name the key gives); wins over a package typed in `repo` |
 | `private` | no | If `true`, the dependency is read with `CICD_READ_TOKEN` (else `CICD_WRITE_TOKEN`). When omitted, inherits the parent vendor's `--private` flag |
 
 Usage:

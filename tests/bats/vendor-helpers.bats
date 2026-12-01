@@ -638,3 +638,80 @@ tree_state() {
     [ "$(sort "$BATS_TEST_TMPDIR/via-checkout.files")" = "$(sort "$BATS_TEST_TMPDIR/via-api.files")" ]
     [ ! -e "$BATS_TEST_TMPDIR/via-checkout/.vendored/pkg/tool/.git" ]
 }
+
+# ── package vendors (VENDOR_PACKAGE) ────────────────────────────────────
+
+@test "package: checkout fetch_file reads under <name>/" {
+    CO="$BATS_TEST_TMPDIR/checkout"
+    mkdir -p "$CO/pkg/sub"
+    echo root > "$CO/tool.sh"
+    echo pkg > "$CO/pkg/tool.sh"
+    export VENDOR_CHECKOUT="$CO" VENDOR_PACKAGE=pkg \
+        VENDOR_MANIFEST="$BATS_TEST_TMPDIR/m.files"
+    run_lib 'fetch_file tool.sh out/tool.sh'
+    [ "$status" -eq 0 ]
+    [ "$(cat out/tool.sh)" = "pkg" ]
+    [ "$(cat "$VENDOR_MANIFEST")" = "out/tool.sh" ]
+}
+
+@test "package: checkout fetch_dir reads under <name>/, recursing once prefixed" {
+    CO="$BATS_TEST_TMPDIR/checkout"
+    mkdir -p "$CO/pkg/hooks/sub" "$CO/hooks"
+    echo a > "$CO/pkg/hooks/a.sh"
+    echo b > "$CO/pkg/hooks/sub/b.sh"
+    echo root > "$CO/hooks/root.sh"
+    export VENDOR_CHECKOUT="$CO" VENDOR_PACKAGE=pkg \
+        VENDOR_MANIFEST="$BATS_TEST_TMPDIR/m.files"
+    run_lib 'fetch_dir hooks out'
+    [ "$status" -eq 0 ]
+    [ "$(cat out/a.sh)" = "a" ]
+    [ "$(cat out/sub/b.sh)" = "b" ]
+    [ ! -e out/root.sh ]
+    [ "$(cat "$VENDOR_MANIFEST")" = "out/a.sh
+out/sub/b.sh" ]
+}
+
+@test "package: a missing file is named with its package path" {
+    CO="$BATS_TEST_TMPDIR/checkout"
+    mkdir -p "$CO"
+    echo root > "$CO/tool.sh"
+    export VENDOR_CHECKOUT="$CO" VENDOR_PACKAGE=pkg
+    run_lib 'fetch_file tool.sh out/tool.sh'
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"pkg/tool.sh not found in the vendor checkout"* ]]
+}
+
+@test "package: empty VENDOR_PACKAGE is the root" {
+    CO="$BATS_TEST_TMPDIR/checkout"
+    mkdir -p "$CO"
+    echo root > "$CO/tool.sh"
+    export VENDOR_CHECKOUT="$CO" VENDOR_PACKAGE=
+    run_lib 'fetch_file tool.sh out/tool.sh'
+    [ "$status" -eq 0 ]
+    [ "$(cat out/tool.sh)" = "root" ]
+}
+
+@test "package: API mode passes the full tag as the ref and prefixes the path" {
+    export VENDOR_PACKAGE=pkg VENDOR_REF=pkg/v1.2.0 GH_TOKEN=tok
+    run_lib 'fetch_file tool.sh out/tool.sh'
+    [ "$status" -eq 0 ]
+    assert_logged "gh [api] [repos/o/r/contents/pkg/tool.sh?ref=pkg/v1.2.0] [--jq] [.content]"
+}
+
+@test "package: API mode curl URL carries the full tag and the prefixed path" {
+    export VENDOR_PACKAGE=pkg VENDOR_REF=pkg/v1.2.0
+    run_lib 'fetch_file tool.sh out/tool.sh'
+    [ "$status" -eq 0 ]
+    [ "$(cat out/tool.sh)" = "curl:$RAW/o/r/pkg/v1.2.0/pkg/tool.sh" ]
+}
+
+@test "package: API mode fetch_dir lists under <name>/ and fetches entries as listed" {
+    export VENDOR_PACKAGE=pkg VENDOR_REF=pkg/v1.2.0
+    listing pkg/hooks $'file\tpkg/hooks/a.sh\ta.sh' $'dir\tpkg/hooks/sub\tsub'
+    listing pkg/hooks/sub $'file\tpkg/hooks/sub/b.sh\tb.sh'
+    run_lib 'fetch_dir hooks out'
+    [ "$status" -eq 0 ]
+    assert_logged 'gh [api] [repos/o/r/contents/pkg/hooks?ref=pkg/v1.2.0] [--jq] [.[] | "\(.type)\t\(.path)\t\(.name)"]'
+    [ "$(cat out/a.sh)" = "curl:$RAW/o/r/pkg/v1.2.0/pkg/hooks/a.sh" ]
+    [ "$(cat out/sub/b.sh)" = "curl:$RAW/o/r/pkg/v1.2.0/pkg/hooks/sub/b.sh" ]
+}
