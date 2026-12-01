@@ -165,6 +165,17 @@ class TestGetFilesToRemove:
         files = rem.get_files_to_remove("tool")
         assert ".vendored/manifests/tool.registry" in files
 
+    def test_includes_post_installed_stamp(self, tmp_repo):
+        """The installer's post-install stamp goes with the vendor (gv-38d8.6)."""
+        manifests_dir = tmp_repo / ".vendored" / "manifests"
+        manifests_dir.mkdir(parents=True)
+        (manifests_dir / "tool.files").write_text(".tool/script.sh\n")
+        assert ".vendored/manifests/tool.post-installed" not in \
+            rem.get_files_to_remove("tool")
+        (manifests_dir / "tool.post-installed").write_text("1.0.0\n")
+        assert ".vendored/manifests/tool.post-installed" in \
+            rem.get_files_to_remove("tool")
+
     def test_error_when_no_manifest(self, tmp_repo):
         """Without a manifest, get_files_to_remove should exit with error."""
         with pytest.raises(SystemExit) as exc_info:

@@ -24,21 +24,39 @@
 #                      (optional; selects checkout mode)
 #   VENDOR_REPO      - The vendor's repo as configured (owner/repo in
 #                      fallback mode)
-#   VENDOR_REF       - Git ref to fetch files at
+#   VENDOR_REF       - Git ref to fetch files at (a package's full tag,
+#                      <name>/vX.Y.Z, for a package vendor)
+#   VENDOR_PACKAGE   - The package's name for a package vendor (unset for a
+#                      repository's root vendor): fetch_file and fetch_dir
+#                      then read a relative repo path under <name>/, so a
+#                      package's install.sh is written as a root one is
 #   VENDOR_MANIFEST  - Path to write the file manifest to
 #   VENDOR_INSTALL_DIR - Target directory for vendor files (optional)
 #   CICD_READ_TOKEN  - Token that reads private repos (optional; first choice)
 #   CICD_WRITE_TOKEN - Token that may also write (optional; second choice)
-#   VENDOR_PAT       - Deprecated old name (optional; third choice)
-#   GH_TOKEN         - Auth token (optional; used when none of the above is set)
+#   VENDOR_PAT       - Old name of CICD_READ_TOKEN (optional; third choice;
+#                      the installer that runs install.sh says so, not this)
+#   GITHUB_TOKEN     - Auth token (optional; used when none of the above is set)
+#   GH_TOKEN         - Auth token (optional; last choice)
+#   This is the installer's token order (git-vendored's README, "Tokens").
 set -euo pipefail
 
 # ── Internal helpers ─────────────────────────────────────────────────────
 
 _vendor_auth_header() {
-    local token="${CICD_READ_TOKEN:-${CICD_WRITE_TOKEN:-${VENDOR_PAT:-${GH_TOKEN:-}}}}"
+    local token="${CICD_READ_TOKEN:-${CICD_WRITE_TOKEN:-${VENDOR_PAT:-${GITHUB_TOKEN:-${GH_TOKEN:-}}}}}"
     if [ -n "$token" ]; then
         echo "Authorization: token $token"
+    fi
+}
+
+_vendor_path() {
+    # A repo path as the vendor's installer names it, resolved in the
+    # repository: under <name>/ for a package vendor (VENDOR_PACKAGE).
+    if [ -n "${VENDOR_PACKAGE:-}" ]; then
+        printf '%s/%s\n' "$VENDOR_PACKAGE" "$1"
+    else
+        printf '%s\n' "$1"
     fi
 }
 
@@ -84,7 +102,8 @@ _vendor_is_empty_dir() {
 
 _vendor_download() {
     # Download a single file from the vendor repo.
-    # Args: <repo_path> <dest_path>
+    # Args: <repo_path> <dest_path>, repo_path already resolved
+    # (_vendor_path): the ref, a package's full tag, is passed as given.
     local repo_path="$1"
     local dest="$2"
 
@@ -147,6 +166,13 @@ fetch_file() {
     # Side effects:
     #   - Creates parent directories as needed
     #   - Appends local_path to $VENDOR_MANIFEST
+    local repo_path
+    repo_path="$(_vendor_path "$1")"
+    _vendor_fetch_file "$repo_path" "$2" "${3:-}"
+}
+
+_vendor_fetch_file() {
+    # fetch_file for a resolved repo path.
     local repo_path="$1"
     local local_path="$2"
     local make_exec="${3:-}"
@@ -178,6 +204,14 @@ fetch_dir() {
     # fetched, directories recursed into; .git, symlinks and submodules are
     # skipped (the API mode handles only files and directories).
     # Fallback mode requires the gh CLI (GitHub API lists the directory).
+    local repo_path
+    repo_path="$(_vendor_path "$1")"
+    _vendor_fetch_dir "$repo_path" "$2"
+}
+
+_vendor_fetch_dir() {
+    # fetch_dir for a resolved repo path; recursion stays resolved (the
+    # API mode's entries carry full repo paths).
     local repo_path="$1"
     local local_path="$2"
 
@@ -198,9 +232,9 @@ fetch_dir() {
                 # uninitialized it is empty (git tracks no empty directory).
                 [ -e "$entry/.git" ] && continue
                 _vendor_is_empty_dir "$entry" && continue
-                fetch_dir "${repo_path%/}/$name" "$local_path/$name" || return 1
+                _vendor_fetch_dir "${repo_path%/}/$name" "$local_path/$name" || return 1
             elif [ -f "$entry" ]; then
-                fetch_file "${repo_path%/}/$name" "$local_path/$name" || return 1
+                _vendor_fetch_file "${repo_path%/}/$name" "$local_path/$name" || return 1
             fi
         done < <(_vendor_list_dir "$src")
         return 0
@@ -222,9 +256,9 @@ fetch_dir() {
     while IFS=$'\t' read -r type path name; do
         [ -z "$type" ] && continue
         if [ "$type" = "file" ]; then
-            fetch_file "$path" "$local_path/$name"
+            _vendor_fetch_file "$path" "$local_path/$name"
         elif [ "$type" = "dir" ]; then
-            fetch_dir "$path" "$local_path/$name"
+            _vendor_fetch_dir "$path" "$local_path/$name"
         fi
     done <<< "$entries"
 }

@@ -4,7 +4,11 @@
 Reads .vendored/config.json and validates that changed files don't modify
 protected vendor files. Skips checking when the PR branch matches a vendor's
 install_branch prefix, or is the installer's multi-vendor branch
-(chore/install-vendors).
+(chore/install-vendors). A vendor's install_branch and allowed are read
+from its registry at the base ref when it is registered there (from the
+head's when it is new on the branch), and its .registry, .deps and
+.post-installed manifests are protected, so a branch cannot widen its own
+exemptions.
 
 The vendor set is read from the base ref too. A vendor registered at the
 base and not at the head is a removal. It is accepted only on its removal
@@ -332,6 +336,12 @@ def get_protected_files(vendor_name, vendor_config, ref=None):
         protected.append(os.path.join(MANIFESTS_DIR, f"{vendor_name}.files"))
         protected.append(os.path.join(MANIFESTS_DIR, f"{vendor_name}.version"))
         protected.append(os.path.join(MANIFESTS_DIR, f"{vendor_name}.commit"))
+        # The registry holds the vendor's own exemptions (allowed,
+        # install_branch): a branch must not widen them
+        protected.append(os.path.join(MANIFESTS_DIR, f"{vendor_name}.registry"))
+        protected.append(os.path.join(MANIFESTS_DIR, f"{vendor_name}.deps"))
+        protected.append(
+            os.path.join(MANIFESTS_DIR, f"{vendor_name}.post-installed"))
         schema_path = os.path.join(MANIFESTS_DIR, f"{vendor_name}.schema")
         if _read_text(schema_path, ref) is not None:
             protected.append(schema_path)
@@ -411,15 +421,22 @@ def check_removed_vendor(vendor_name, vendor_config, changed_files, branch,
 
 
 def check_vendor(vendor_name, vendor_config, changed_files, branch,
-                 base_ref=None):
+                 base_ref=None, base_config=None):
     """Check a single vendor's protection rules. Returns list of violations.
 
     With base_ref, what the vendor's manifest at base_ref protected is
     protected too, so deleting its manifest (while keeping its config) on
     the branch does not unprotect its files.
+
+    base_config is the vendor's registry at base_ref (None when the vendor
+    is new on the branch). Its exemptions, install_branch and allowed, are
+    read from it rather than from the head's, so a branch cannot widen the
+    exemptions it is checked against; a vendor new on the branch uses the
+    head's.
     """
+    rules = base_config if base_config is not None else vendor_config
     # Skip if branch matches this vendor's install_branch prefix
-    install_branch = vendor_config.get("install_branch", "")
+    install_branch = rules.get("install_branch", "")
     if install_branch and branch.startswith(install_branch):
         return []
     # Skip on the installer's own multi-vendor branch. When one run updates
@@ -432,7 +449,7 @@ def check_vendor(vendor_name, vendor_config, changed_files, branch,
     if base_ref is not None and read_manifest(vendor_name, base_ref) is not None:
         protected = protected + get_protected_files(
             vendor_name, vendor_config, base_ref)
-    allowed = vendor_config.get("allowed", [])
+    allowed = rules.get("allowed", [])
     violations = []
 
     for filepath in changed_files:
@@ -507,7 +524,8 @@ def main():
 
     for vendor_name, vendor_config in vendors.items():
         violations = check_vendor(vendor_name, vendor_config, changed_files,
-                                  branch, base_ref)
+                                  branch, base_ref,
+                                  base_vendors.get(vendor_name))
         if violations:
             all_violations[vendor_name] = violations
 
