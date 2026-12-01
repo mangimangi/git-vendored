@@ -181,3 +181,46 @@ def labels_file(**versions):
         tag: [{"name": n, "reason": r, "date": "2026-11-28", "commit": c,
                "fixed_in": f} for n, r, f, c in labels]
         for tag, labels in versions.items()}})
+
+
+# ── A repository with packages ────────────────────────────────────────────
+
+# One installer for the root and each package: it copies tool.sh from the
+# directory of the package it was run for, so the installed file shows
+# which ran, and records VENDOR_REF and VENDOR_PACKAGE.
+PACKAGE_INSTALL_SH = """#!/bin/bash
+set -euo pipefail
+here="$VENDOR_CHECKOUT${VENDOR_PACKAGE:+/$VENDOR_PACKAGE}"
+mkdir -p "$VENDOR_INSTALL_DIR"
+cp "$here/tool.sh" "$VENDOR_INSTALL_DIR/tool.sh"
+printf '%s|%s\\n' "$VENDOR_REF" "${VENDOR_PACKAGE-unset}" \\
+    > "$VENDOR_INSTALL_DIR/env.txt"
+printf '%s\\n' "$VENDOR_INSTALL_DIR/tool.sh" "$VENDOR_INSTALL_DIR/env.txt" \\
+    > "$VENDOR_MANIFEST"
+"""
+
+
+def make_suite(vendor_repo, packages=("a", "b"), versions=("1.0.0",),
+               root=True, name="suite"):
+    """A repository with packages and, when `root`, a root vendor.
+
+    Each package <p> has <p>/install.sh and <p>/tool.sh; the root has
+    install.sh and tool.sh. `versions` is a sequence of commits, each
+    either a version (every series is tagged at it) or a dict
+    {series: version} ("" for the root) tagging only those series. Returns
+    the VendorRepo.
+    """
+    repo = vendor_repo(name)
+    series = ([""] if root else []) + list(packages)
+    for step in versions:
+        tagged = step if isinstance(step, dict) else {s: step for s in series}
+        for s in series:
+            where = f"{s}/" if s else ""
+            repo.write(f"{where}install.sh", PACKAGE_INSTALL_SH)
+            version = tagged.get(s)
+            if version is not None:
+                repo.write(f"{where}tool.sh", f"echo {s or 'root'} {version}\n")
+        repo.commit(str(step))
+        for s, version in tagged.items():
+            repo.tag(f"{s}/v{version}" if s else f"v{version}")
+    return repo

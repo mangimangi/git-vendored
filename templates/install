@@ -583,6 +583,16 @@ Resolved = collections.namedtuple("Resolved", "version tag commit override",
                                   defaults=(None,))
 
 
+def package_prefix(package):
+    """The tag prefix of a package's series (`<name>/`), '' for the root."""
+    return f"{package}/" if package else ""
+
+
+def shown_version(version, prefix=""):
+    """A version as messages print it: the full tag for a package."""
+    return f"{prefix}v{version}" if prefix else version
+
+
 def recorded_version(resolved):
     """What the manifest records: the override's ref, else the version."""
     return resolved.override or resolved.version
@@ -620,16 +630,20 @@ class LabelledVersionRefused(Exception):
         self.version = version
 
 
-def _say_passed_over(vendor_name, choice, token):
-    """Name each version newer than `latest`'s choice, and the labels why."""
+def _say_passed_over(vendor_name, choice, token, prefix=""):
+    """Name each version newer than `latest`'s choice, and the labels why.
+
+    A package's versions are printed as full tags (`<name>/vX.Y.Z`).
+    """
     for version, ruling in choice.passed:
         why = "; ".join(label_text(label) for label in ruling)
-        print(f"{vendor_name}: passed over {version} (newer than "
-              f"{choice.version}): {_scrub(why, token)}")
+        print(f"{vendor_name}: passed over {shown_version(version, prefix)} "
+              f"(newer than {shown_version(choice.version, prefix)}): "
+              f"{_scrub(why, token)}")
 
 
 def _labelled(vendor_name, repo, requested_version, choice, token,
-              allow_labelled):
+              allow_labelled, prefix=""):
     """A version a label rules out: refuse it, or with --allow-labelled
     install it.
 
@@ -645,20 +659,23 @@ def _labelled(vendor_name, repo, requested_version, choice, token,
               f"label ({where}); nothing was installed")
         for version, ruling in choice.passed:
             for label in ruling:
-                print(f"  {version}: {_scrub(label_text(label), token)}")
+                print(f"  {shown_version(version, prefix)}: "
+                      f"{_scrub(label_text(label), token)}")
         if allow_labelled:
             print(f"{ALLOW_LABELLED_FLAG} does not apply to latest: name a "
                   "version with --version to install it anyway.")
         raise LabelledVersionRefused(vendor_name, "latest")
     labels = [_scrub(label_text(label), token) for label in choice.ruling]
+    named = choice.tag if prefix else requested_version
     if allow_labelled:
-        print(f"::warning::{vendor_name} {choice.version} is ruled out by "
+        print(f"::warning::{vendor_name} "
+              f"{choice.tag if prefix else choice.version} is ruled out by "
               f"a label; installing it because {ALLOW_LABELLED_FLAG} was "
               "given:")
         for line in labels:
             print(f"::warning::  {line}")
         return Resolved(choice.version, choice.tag, choice.commit)
-    print(f"::error::{vendor_name} {requested_version} is ruled out by a "
+    print(f"::error::{vendor_name} {named} is ruled out by a "
           f"label ({where}):")
     for line in labels:
         print(f"  {line}")
@@ -667,7 +684,7 @@ def _labelled(vendor_name, repo, requested_version, choice, token,
     raise LabelledVersionRefused(vendor_name, requested_version)
 
 
-def vendor_override(name, repo, token):
+def vendor_override(name, repo, token, package=None):
     """Resolved at GIT_DEPS_OVERRIDES's ref for this vendor, or None.
 
     The ref's commit is fetched by sha; the manifest records the bare
@@ -677,7 +694,7 @@ def vendor_override(name, repo, token):
     """
     if not overrides_set():
         return None
-    found, why = find_override(name, vendor_git_url(repo), token)
+    found, why = find_override(name, vendor_git_url(repo), token, package)
     if found is None and why is None:
         return None
     if found is None:
@@ -685,7 +702,7 @@ def vendor_override(name, repo, token):
         print("Nothing was installed.")
         sys.exit(1)
     ref, sha = found
-    version = override_version(ref)
+    version = override_version(ref, package)
     print(f"::warning::{name}: installing override {ref} ({sha}), "
           "not a release; labels not consulted")
     sys.stdout.flush()
@@ -711,7 +728,9 @@ def prepare_overrides(run_vendors):
         if not repo:
             continue
         url = vendor_git_url(repo)
-        keys = [k for k in overrides if override_matches(k, name, url)]
+        package = vendor_config.get("package")
+        keys = [k for k in overrides
+                if override_matches(k, name, url, package)]
         if not keys:
             continue
         used.update(keys)
@@ -719,7 +738,7 @@ def prepare_overrides(run_vendors):
             token = get_auth_token(vendor_config)
         except VendorUnreadable:
             sys.exit(1)
-        found, why = find_override(name, url, token)
+        found, why = find_override(name, url, token, package)
         if found is None:
             print(f"::error::{_scrub(why, token)}")
             print("Nothing was changed.")
@@ -731,7 +750,7 @@ def prepare_overrides(run_vendors):
 
 
 def resolve_version(vendor_name, repo, requested_version, token, prefix="",
-                    allow_labelled=False, name=None):
+                    allow_labelled=False, name=None, package=None):
     """Resolve the version, tag and commit to install for a vendor.
 
     The single place a requested version becomes a tag and a commit: from
@@ -746,10 +765,22 @@ def resolve_version(vendor_name, repo, requested_version, token, prefix="",
     its tags alone. A vendor GIT_DEPS_OVERRIDES names (by `name`, else
     `vendor_name`, or by its source) is resolved at the override's commit
     instead (vendor_override).
+
+    For a package vendor (`package`) every question is asked of the series
+    `<package>/vX.Y.Z` (the prefix), its labels are those keyed by that
+    full tag, and messages print the full tag; a requested `vX` is `X`.
     """
-    override = vendor_override(name or vendor_name, repo, token)
+    if package:
+        prefix = package_prefix(package)
+    # Messages print a package's full tags (a bare prefix= call, as tests
+    # and callers outside the package path make, keeps bare versions).
+    shown = prefix if package else ""
+    override = vendor_override(name or vendor_name, repo, token, package)
     if override is not None:
         return override
+    if (requested_version and requested_version.startswith("v")
+            and _parse_version(requested_version[1:]) is not None):
+        requested_version = requested_version[1:]
     tags = list_tags(repo, token)
     labels, why = read_labels(vendor_git_url(repo), token)
     if labels is None:
@@ -760,18 +791,20 @@ def resolve_version(vendor_name, repo, requested_version, token, prefix="",
         raise VendorUnreadable(f"cannot read the labels of {repo}")
     choice = choose_version(tags, labels, requested_version, prefix)
     if choice.problem == "no-tag":
+        wanted = (f" ({shown_version(requested_version, shown)})"
+                  if shown else "")
         print(f"::error::Version {requested_version} of {vendor_name} "
-              f"has no tag in {repo}")
+              f"has no tag{wanted} in {repo}")
         raise VendorUnreadable(f"version {requested_version} has no tag in "
                                f"{repo}")
     if choice.problem == "no-versions":
         print(f"::error::{repo} has no version tags "
-              f"(expected tags like v1.0.0)")
-        raise VendorUnreadable(f"{repo} has no version tags")
+              f"(expected tags like {prefix}v1.0.0)")
+        raise VendorUnreadable(f"{repo} has no {prefix}version tags")
     if choice.problem:
         return _labelled(vendor_name, repo, requested_version, choice, token,
-                         allow_labelled)
-    _say_passed_over(vendor_name, choice, token)
+                         allow_labelled, shown)
+    _say_passed_over(vendor_name, choice, token, shown)
     return Resolved(choice.version, choice.tag, choice.commit)
 
 
@@ -1380,8 +1413,11 @@ def install_new_vendor(repo, version, token, name=None, deps_mode=None,
     installing_set.append(address)
 
     # Pre-validate: the version's tag, then that tag has an installer
-    resolved = resolve_version(repo, repo, version, token,
-                               allow_labelled=allow_labelled, name=name)
+    # A root vendor's messages name its repo, as before; a package's name
+    # the vendor (one repo has several).
+    resolved = resolve_version(name if package else repo, repo, version,
+                               token, allow_labelled=allow_labelled,
+                               name=name, package=package)
     with fetch_vendor(repo, resolved.tag, token, resolved.commit,
                       by_commit=bool(resolved.override)) as checkout:
         check_install_sh(checkout, repo)
@@ -1426,7 +1462,8 @@ def _add_from_checkout(repo, resolved, token, name, deps_mode,
 
     # Run install.sh (no vendor_config for new vendors — they don't have one yet)
     print(f"Adding {format_address(repo, package)} "
-          f"{resolved.override or 'v' + resolved_version}...")
+          f"{resolved.override or (ref if package else 'v' + resolved_version)}"
+          "...")
     manifest_files = download_and_run_install(repo, resolved_version, token,
                                               vendor_name=name,
                                               checkout=checkout, ref=ref)
@@ -1556,8 +1593,9 @@ def install_existing_vendor(vendor_name, vendor_config, requested_version,
     installing_set.append(address)
 
     token = get_auth_token(vendor_config)
+    package = vendor_config.get("package")
     resolved = resolve_version(vendor_name, repo, requested_version, token,
-                               allow_labelled=allow_labelled)
+                               allow_labelled=allow_labelled, package=package)
     target_version = recorded_version(resolved)
     current_version = get_current_version(vendor_name, vendor_config)
     recorded = read_manifest_commit(vendor_name)
@@ -1570,7 +1608,7 @@ def install_existing_vendor(vendor_name, vendor_config, requested_version,
         at = f"override {resolved.override} ({resolved.commit})"
     else:
         current = current_version == target_version
-        at = f"v{target_version}"
+        at = resolved.tag if package else f"v{target_version}"
         if current and recorded and recorded != resolved.commit:
             print(f"::warning::{vendor_name}: tag {resolved.tag} now points "
                   f"at {resolved.commit}, recorded {recorded}")
@@ -3400,19 +3438,36 @@ def parse_overrides(value):
     return overrides, None
 
 
-def override_matches(key, name, url):
-    """True when `key` names the vendor `name` whose source is `url`."""
+def override_matches(key, name, url, package=None):
+    """True when `key` names the vendor `name` whose source is `url`.
+
+    A key naming a source (its URL, owner/repo) covers every vendor
+    installed from it: its root vendor and each of its packages. A key
+    naming a package of a source (`<source>:<package>`, the colon after
+    the last `/`) covers that package's vendor only. A key naming a vendor
+    covers that vendor only. The split is done here, not by parse_address,
+    so the handover stays self-contained.
+    """
     bare = key[len("git:"):] if key.startswith("git:") else key
-    return bare == name or bare == url or _hv_url(bare) == url
+    if bare == name:
+        return True
+    source, key_package = bare, None
+    slash = bare.rfind("/")
+    colon = bare.find(":", slash + 1) if slash >= 0 else -1
+    if colon >= 0:
+        source, key_package = bare[:colon], bare[colon + 1:]
+    if key_package is not None and key_package != package:
+        return False
+    return source == url or _hv_url(source) == url
 
 
-def override_ref(overrides, name, url):
+def override_ref(overrides, name, url, package=None):
     """(key, ref) of the override naming this vendor, or None.
 
     (None, why) when two keys name it with different refs.
     """
     found = [(key, ref) for key, ref in overrides.items()
-             if override_matches(key, name, url)]
+             if override_matches(key, name, url, package)]
     if len({ref for _, ref in found}) > 1:
         keys = ", ".join(key for key, _ in found)
         return None, f"{OVERRIDES_ENV}: {keys} name {name} with different refs"
@@ -3465,15 +3520,22 @@ def resolve_override_ref(url, ref, token):
     return sha, None
 
 
-def override_version(ref):
-    """What an override records: the bare X.Y.Z for a vX.Y.Z tag, else ref."""
+def override_version(ref, package=None):
+    """What an override records: the bare X.Y.Z for a vX.Y.Z tag, else ref.
+
+    For a package vendor its own tag `<package>/vX.Y.Z` records X.Y.Z too.
+    """
+    if package and ref.startswith(f"{package}/"):
+        rest = ref[len(package) + 1:]
+        if rest.startswith("v") and _parse_version(rest[1:]) is not None:
+            return rest[1:]
     bare = ref[1:] if ref.startswith("v") else None
     if bare and _parse_version(bare) is not None:
         return bare
     return ref
 
 
-def find_override(name, url, token):
+def find_override(name, url, token, package=None):
     """The override naming this vendor this run: (ref, sha), or None.
 
     Reads GIT_DEPS_OVERRIDES (parse_overrides, override_ref) and looks the
@@ -3484,7 +3546,7 @@ def find_override(name, url, token):
     overrides, why = parse_overrides(os.environ.get(OVERRIDES_ENV, ""))
     if overrides is None:
         return None, why
-    found, why = override_ref(overrides, name, url)
+    found, why = override_ref(overrides, name, url, package)
     if found is None:
         return None, why
     key, ref = found

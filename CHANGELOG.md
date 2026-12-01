@@ -33,7 +33,11 @@
 
 - gv-38d8.1: **A vendor can be a package of a repository.** A registry carries a new vendor-owned field `package` beside `repo` (absent for a repository's root vendor). A `_vendor` block that ships `package` (or another `repo`) is taken on update like any vendor-owned field, so a vendor can move to being a package of another repository through an ordinary update; a block that names the same `repo` and no `package` keeps the one registered.
 
+- gv-38d8.2: **A package is released by its own tags, `<name>/vX.Y.Z`, and labelled by them.** For a package vendor every version question uses its series: `latest` is the highest `<name>/vX.Y.Z` no label rules out, `--version X` (or `vX`) is the tag `<name>/vX`, `.vendored/manifests/<vendor>.version` records the bare `X.Y.Z`, and messages print the full tag. The root series still leaves out tags that contain `/`. A label keyed `<name>/vX.Y.Z` rules out that package's version only; a root key (`vX.Y.Z`) never applies to a package, nor a package's key to the root.
+
 ### For repository owners
+
+- gv-38d8.2: **An override keyed by a repository covers every package installed from it.** A `GIT_DEPS_OVERRIDES` key naming a repository's URL (or owner/repo) installs its root vendor and each of its package vendors at the one ref; a key naming a vendor, or `<repo>:<package>`, covers only that vendor. An override ref that is a package's tag (`<name>/vX.Y.Z`) records the bare `X.Y.Z`.
 
 - gv-38d8.1: **A vendor is addressed as `owner/repo:package`.** `owner/repo:package` (or `<url>:package`) names one package of a repository; `owner/repo` (or a URL) still names the repository's root vendor. The package is what follows a colon after the last `/`, so `git@github.com:owner/repo:package` and `https://host/owner/repo.git:package` parse and `git@github.com:owner/repo` has no package. A package name is `[A-Za-z0-9][A-Za-z0-9._-]*`; anything else after that colon is refused. The address form is only how a vendor is typed (the command line, the `vendor` input of `update-vendored`); the registry stores `repo` and `package`. A package vendor's default name is the package's. Two packages of one repository, or a package and the root vendor, are separate vendors; the same package added again under another `--name` is refused, naming both. `.vendored/feedback` shows a vendor's package.
 

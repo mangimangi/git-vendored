@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import make_suite
+
 ROOT = Path(__file__).parent.parent
 
 
@@ -32,17 +34,6 @@ def _import(path, name):
 
 inst = _import("templates/install", "vendored_install_addr")
 fb = _import("templates/feedback", "vendored_feedback_addr")
-
-# One installer for the root and each package: it copies the file of the
-# directory it sits in, so whichever ran is visible in the installed file.
-INSTALL_SH = """#!/bin/bash
-set -euo pipefail
-here="$VENDOR_CHECKOUT${VENDOR_PACKAGE:+/$VENDOR_PACKAGE}"
-mkdir -p "$VENDOR_INSTALL_DIR"
-cp "$here/tool.sh" "$VENDOR_INSTALL_DIR/tool.sh"
-printf '%s\\n' "$VENDOR_INSTALL_DIR/tool.sh" > "$VENDOR_MANIFEST"
-"""
-
 
 # ── the parser ────────────────────────────────────────────────────────────
 
@@ -254,26 +245,6 @@ class TestRefreshRegistry:
 
 
 # ── end to end: two packages of one repository ────────────────────────────
-
-def make_suite(vendor_repo, packages=("a", "b"), versions=("1.0.0",),
-               root=True):
-    """A repository with packages (each <name>/install.sh, tags <name>/vX)
-    and, when `root`, a root vendor (install.sh, tags vX)."""
-    repo = vendor_repo("suite")
-    for v in versions:
-        if root:
-            repo.write("install.sh", INSTALL_SH)
-            repo.write("tool.sh", f"echo root {v}\n")
-        for p in packages:
-            repo.write(f"{p}/install.sh", INSTALL_SH)
-            repo.write(f"{p}/tool.sh", f"echo {p} {v}\n")
-        repo.commit(v)
-        if root:
-            repo.tag(f"v{v}")
-        for p in packages:
-            repo.tag(f"{p}/v{v}")
-    return repo
-
 
 @pytest.fixture
 def adopter(tmp_path, monkeypatch):
