@@ -18,8 +18,11 @@
 #      the step scripts update-vendored.sh and remove-vendored.sh
 #      (executable).
 #
-# No case installs git-deps for the candidate to use: labels and overrides
-# are the candidate's own. The cases:
+# No case installs git-deps or reads its repository: labels and overrides
+# are the candidate's own. The upgrade past an installed git-deps (from
+# git-vendored 0.2.3 with git-deps 0.2.0) was proved up to 0.4.0's
+# development and is no longer checked: the git-deps repository is gone.
+# The cases:
 #   install  - installs $VENDOR_SPEC at $INSTALL_VERSION through git
 #              (`.vendored/install <spec> --version ...`), then updates it to
 #              $UPDATE_VERSION through the update path (`.vendored/install
@@ -59,20 +62,6 @@
 #              git-vendored is the overridden vendor because its install.sh
 #              installs from VENDOR_CHECKOUT; git-semver's downloads files at
 #              tag v<version>, so it cannot install an unreleased commit.
-#   legacy   - a repository as 0.2.3 left it: git-vendored $LEGACY_RELEASE
-#              bootstrapped from its release and registered, git-deps
-#              $GIT_DEPS_VERSION installed from its release (0.2.3 honours
-#              an override only through git-deps) and $VENDOR_SPEC at
-#              $INSTALL_VERSION. `.vendored/install all` with
-#              GIT_DEPS_OVERRIDES setting git-vendored to the commit under
-#              test upgrades it to the candidate. Then the installed git-deps
-#              and one first on PATH are replaced by tripwires, and the
-#              candidate installs again (`.vendored/install $VENDOR_NAME
-#              --version $UPDATE_VERSION`, then `all` under the override):
-#              both succeed and the tripwire is never run. That second
-#              `all` finds git-vendored already at the override ("already
-#              at override <sha> (<sha>), skipping"), so only its manifests
-#              are checked: results= lists only the vendors a run changed.
 #   remove   - the candidate bootstrapped, $VENDOR_SPEC installed and
 #              committed, then on branch chore/remove-$VENDOR_NAME
 #              `.vendored/remove $VENDOR_NAME --force` (which names that
@@ -91,8 +80,9 @@
 #              commit (gv-27ec). The newest released git-vendored (the
 #              highest v<X.Y.Z> tag of $GV_URL) is bootstrapped with its own
 #              install.sh and registered (GIT_VENDORED_HANDOVER=<it>
-#              .vendored/install git-vendored --version <it>), git-deps is
-#              installed (it sorts before git-vendored), and
+#              .vendored/install git-vendored --version <it>), $VENDOR_SPEC
+#              is installed at $INSTALL_VERSION (it sorts before
+#              git-vendored and has an update), and
 #              `.vendored/install all` runs with GIT_DEPS_OVERRIDES setting
 #              git-vendored to the commit under test (the checkout's HEAD):
 #              the released installer hands over to it. git-vendored must
@@ -109,7 +99,7 @@
 #              exactly that known result and says so, so it cannot pass for
 #              another reason.
 #   unreadable - one unreadable vendor does not stop `all` (gv-b54a). The
-#              newest release, registered as in `upgrade`, with git-deps,
+#              newest release, registered as in `upgrade`, with
 #              $VENDOR_SPEC at $INSTALL_VERSION (a real vendor with an
 #              update) and $UNREADABLE_NAME, registered with a URL that
 #              cannot be read ($UNREADABLE_URL). `.vendored/install all`
@@ -147,16 +137,12 @@ VENDOR_SPEC="mangimangi/git-semver"
 VENDOR_NAME="git-semver"
 INSTALL_VERSION="0.1.2"
 UPDATE_VERSION="0.2.0"
-GIT_DEPS_SPEC="mangimangi/git-deps"
-GIT_DEPS_VERSION="0.2.0"
 GIT_DEPS=".vendored/pkg/git-deps/git-deps"
 GV_URL="https://github.com/mangimangi/git-vendored.git"
 LABELLED_VERSION="0.0.33"
 FIXED_IN="0.0.34"
 # Never printed by the candidate: it reads labels itself.
 NOT_CONSULTED="labels were not consulted"
-# The release a repository with git-deps is upgraded from (legacy).
-LEGACY_RELEASE="0.2.3"
 FIRST_RELEASE="0.1.0"
 # The newest release without the gv-27ec fix: from a registered
 # $FIRST_RELEASE, `all` to it leaves git-vendored at $FIRST_RELEASE.
@@ -320,22 +306,6 @@ print(".".join(map(str, max(found))) if found else "")
 ' "$dir.json"
 }
 
-# plant_tripwires: the installed git-deps and one first on PATH replaced by
-# a program that records it was run (in .git/git-deps-ran) and fails.
-plant_tripwires() {
-    local marker="$PWD/.git/git-deps-ran" bin="$PWD/.git/tripwire-bin" script
-    script="#!/bin/sh
-echo \"\$0 \$*\" >> '$marker'
-echo '::error::real-install: git-deps was run' >&2
-exit 97"
-    mkdir -p "$bin" "$(dirname "$GIT_DEPS")"
-    printf '%s\n' "$script" > "$GIT_DEPS"
-    printf '%s\n' "$script" > "$bin/git-deps"
-    chmod +x "$GIT_DEPS" "$bin/git-deps"
-    PATH="$bin:$PATH"
-    export PATH
-}
-
 # bootstrap_release <version>: git-vendored <version> as released, installed
 # with its own install.sh, then registered by that release without a
 # handover (as every tool repository has it).
@@ -377,9 +347,8 @@ print(found)
 
 # expect_gv <version> <commit> <log>: git-vendored's manifests, and the
 # version reported for it, after an update that changed it (results= lists
-# only changed vendors: upgrade, unreadable and legacy's first `all` start
-# from a release, so git-vendored changes; after a run that finds it
-# current, use expect_gv_unchanged). An empty <commit> is not checked (a
+# only changed vendors: upgrade and unreadable start from a release, so
+# git-vendored changes). An empty <commit> is not checked (a
 # release bootstrapped with install.sh records none).
 expect_gv() {
     local have
@@ -391,27 +360,6 @@ expect_gv() {
     fi
     have="$(reported_version "$3")"
     [ "$have" = "$1" ] || fail "git-vendored was reported at '$have', its manifest says $1"
-}
-
-# expect_gv_unchanged <version> <commit> <log>: after an update that found
-# git-vendored already there: its manifests, the installer's "already at"
-# line, and no new version reported for it (results= lists only the
-# vendors an update changed, so an unchanged git-vendored is not in it).
-expect_gv_unchanged() {
-    local have
-    have="$(cat "$GV_MANIFEST.version" 2>/dev/null || true)"
-    [ "$have" = "$1" ] || fail "git-vendored is at '$have', expected $1"
-    have="$(cat "$GV_MANIFEST.commit" 2>/dev/null || true)"
-    [ "$have" = "$2" ] || fail "git-vendored's commit is '$have', expected $2"
-    expect_in "$3" "git-vendored: already at override $1 ($2), skipping"
-    have="$(reported_version "$3")"
-    [ -z "$have" ] || fail "git-vendored was reported at '$have' by an update that found it current"
-}
-
-install_git_deps() {
-    python3 .vendored/install "$GIT_DEPS_SPEC" --version "$GIT_DEPS_VERSION"
-    [ -x "$GIT_DEPS" ] || fail "$GIT_DEPS is not installed"
-    commit "install git-deps $GIT_DEPS_VERSION"
 }
 
 case_install() {
@@ -480,32 +428,6 @@ case_override() {
     have="$(cat .vendored/manifests/git-vendored.commit)"
     [ "$have" = "$sha" ] || fail "git-vendored's commit is $have, expected $sha"
     echo "real-install: git-vendored installed at override $sha"
-}
-
-case_legacy() {
-    local sha log="$SCRATCH_LOG"
-    bootstrap_release "$LEGACY_RELEASE"
-    install_git_deps
-    python3 .vendored/install "$VENDOR_SPEC" --version "$INSTALL_VERSION"
-    check_installed "$INSTALL_VERSION"
-    commit "install $VENDOR_NAME $INSTALL_VERSION"
-    sha="$(git -C "$CHECKOUT" rev-parse HEAD)"
-    GIT_DEPS_OVERRIDES="$GV_URL=$sha" run_logged "$log" python3 .vendored/install all \
-        || fail "all from git-vendored $LEGACY_RELEASE with git-deps to $sha failed"
-    expect_gv "$sha" "$sha" "$log"
-    cmp -s .vendored/install "$CHECKOUT/templates/install" \
-        || fail ".vendored/install is not the installer under test"
-    echo "real-install: git-vendored $LEGACY_RELEASE with git-deps $GIT_DEPS_VERSION upgraded to $sha"
-    plant_tripwires
-    run_logged "$log" python3 .vendored/install "$VENDOR_NAME" --version "$UPDATE_VERSION" \
-        || fail "the upgraded installer could not install $VENDOR_NAME $UPDATE_VERSION"
-    check_installed "$UPDATE_VERSION"
-    GIT_DEPS_OVERRIDES="$GV_URL=$sha" run_logged "$log" python3 .vendored/install all \
-        || fail "all under the override after the upgrade failed"
-    expect_gv_unchanged "$sha" "$sha" "$log"
-    [ ! -e .git/git-deps-ran ] \
-        || fail "the upgraded installer ran git-deps: $(cat .git/git-deps-ran)"
-    echo "real-install: the upgraded installer installed again and never ran git-deps"
 }
 
 case_remove() {
@@ -592,7 +514,9 @@ case_upgrade() {
     released="$(newest_release)"
     [ -n "$released" ] || fail "cannot read the releases of $GV_URL"
     bootstrap_release "$released"
-    install_git_deps
+    python3 .vendored/install "$VENDOR_SPEC" --version "$INSTALL_VERSION"
+    check_installed "$INSTALL_VERSION"
+    commit "install $VENDOR_NAME $INSTALL_VERSION"
     sha="$(git -C "$CHECKOUT" rev-parse HEAD)"
     GIT_DEPS_OVERRIDES="$GV_URL=$sha" run_logged "$log" python3 .vendored/install all \
         || fail "all from git-vendored $released to $sha failed"
@@ -629,7 +553,6 @@ case_unreadable() {
     released="$(newest_release)"
     [ -n "$released" ] || fail "cannot read the releases of $GV_URL"
     bootstrap_release "$released"
-    install_git_deps
     python3 .vendored/install "$VENDOR_SPEC" --version "$INSTALL_VERSION"
     check_installed "$INSTALL_VERSION"
     mkdir -p .vendored/configs .vendored/manifests
@@ -875,10 +798,10 @@ run_case() {
     echo "real-install: $label run, case $name, passed"
 }
 
-# run_once <label> [token]: the eight cases, then the four package cases.
+# run_once <label> [token]: the seven cases, then the four package cases.
 run_once() {
     local name
-    for name in install labelled override legacy remove upgrade first unreadable \
+    for name in install labelled override remove upgrade first unreadable \
             package package-labelled package-override package-bare; do
         run_case "$name" "$@"
     done
