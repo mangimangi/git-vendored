@@ -1561,17 +1561,40 @@ def _add_from_checkout(repo, resolved, token, name, deps_mode,
     return _result(new_key, "none", resolved, True)
 
 
-def _result(vendor_name, old_version, resolved, changed):
-    """One vendor's result; `overridden` marks an install at an override."""
+def _result(vendor_name, old_version, resolved, changed,
+            install_branch=None):
+    """One vendor's result; `overridden` marks an install at an override.
+
+    `install_branch` is the registry's install_branch as it was before an
+    update (see install_branch_for).
+    """
     result = {
         "vendor": vendor_name,
         "old_version": old_version,
         "new_version": recorded_version(resolved),
         "changed": changed,
     }
+    if install_branch:
+        result["install_branch"] = install_branch
     if resolved.override:
         result["overridden"] = True
     return result
+
+
+def install_branch_for(result, vendors):
+    """The branch prefix a pull request for this result is pushed on.
+
+    An update takes it from the vendor's registry as it was before the
+    update (kept in the result), not from the one the installed version
+    shipped: .vendored/check reads install_branch from the registry at the
+    pull request's base, so an update that changes install_branch must
+    still land on a branch the base accepts. A new vendor (nothing before
+    it) uses the registry now on disk.
+    """
+    name = result["vendor"]
+    if result.get("install_branch"):
+        return result["install_branch"]
+    return vendors.get(name, {}).get("install_branch", f"chore/install-{name}")
 
 
 def install_existing_vendor(vendor_name, vendor_config, requested_version,
@@ -1673,7 +1696,8 @@ def install_existing_vendor(vendor_name, vendor_config, requested_version,
     install_dir = f".vendored/pkg/{vendor_name}" if not is_dogfood else None
     run_post_install_hook(vendor_name, install_dir, resolved.version)
 
-    return _result(vendor_name, current_version or "none", resolved, True)
+    return _result(vendor_name, current_version or "none", resolved, True,
+                   vendor_config.get("install_branch"))
 
 
 # ── Output ────────────────────────────────────────────────────────────────
@@ -1696,8 +1720,7 @@ def output_result(result):
     print(f"changed={str(result['changed']).lower()}")
 
     config = load_config()
-    vendor_config = config.get("vendors", {}).get(result["vendor"], {})
-    install_branch = vendor_config.get("install_branch", f"chore/install-{result['vendor']}")
+    install_branch = install_branch_for(result, config.get("vendors", {}))
 
     write_github_output({
         "vendor": result["vendor"],
@@ -1771,10 +1794,7 @@ def _pr_metadata(results):
 
     if len(results) == 1:
         r = changed[0]
-        vendor_config = vendors.get(r["vendor"], {})
-        install_branch = vendor_config.get(
-            "install_branch", f"chore/install-{r['vendor']}"
-        )
+        install_branch = install_branch_for(r, vendors)
         return {
             "branch": f"{install_branch}-v{r['new_version']}",
             "title": f"chore: install {r['vendor']} v{r['new_version']}",

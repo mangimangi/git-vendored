@@ -1303,7 +1303,10 @@ class TestReadAtRef:
             ".vendored/pkg/tool/run", ".vendored/pkg/tool/settings.json",
             ".vendored/manifests/tool.files",
             ".vendored/manifests/tool.version",
-            ".vendored/manifests/tool.commit"]
+            ".vendored/manifests/tool.commit",
+            ".vendored/manifests/tool.registry",
+            ".vendored/manifests/tool.deps",
+            ".vendored/manifests/tool.post-installed"]
 
     def test_read_config_at_an_unknown_ref_is_none(self, git_repo):
         assert check.read_config(ref="no-such-ref") is None
@@ -1320,3 +1323,183 @@ class TestDoubleStarNamedFile:
         after the first prefix matches the last suffix."""
         assert check.matches_any_pattern(".vendored/a/b.py",
                                          [".vendored/**/x/**/b.py"])
+
+
+# ── Tests: exemptions read from the base (gv-38d8.6) ──────────────────────
+
+TOOL_REGISTRY = {"repo": "o/tool", "install_branch": "chore/install-tool",
+                 "allowed": [".vendored/pkg/tool/settings.json"]}
+
+
+@pytest.fixture
+def registered_tool(git_repo):
+    """git_repo whose main also holds tool's .registry (the one in force),
+    .deps and .post-installed; the branch feature checked out."""
+    _git(git_repo, "checkout", "-q", "main")
+    _write(git_repo, ".vendored/manifests/tool.registry",
+           json.dumps(TOOL_REGISTRY))
+    _write(git_repo, ".vendored/manifests/tool.deps", "other\n")
+    _write(git_repo, ".vendored/manifests/tool.post-installed", "1.0.0\n")
+    _git(git_repo, "add", "-A")
+    _git(git_repo, "commit", "-q", "-m", "registry")
+    _git(git_repo, "checkout", "-q", "-B", "feature")
+    return git_repo
+
+
+def _set_registry(repo, **fields):
+    _write(repo, ".vendored/manifests/tool.registry",
+           json.dumps(dict(TOOL_REGISTRY, **fields)))
+
+
+class TestExemptionsFromTheBase:
+    @pytest.mark.parametrize("name", ["registry", "deps", "post-installed"])
+    def test_registry_deps_and_post_installed_are_protected(
+            self, registered_tool, monkeypatch, capsys, name):
+        _write(registered_tool, f".vendored/manifests/tool.{name}",
+               '{"repo": "o/edited"}\n')
+        _git(registered_tool, "commit", "-q", "-am", f"edit tool.{name}")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        assert f"    - .vendored/manifests/tool.{name}\n" in \
+            capsys.readouterr().out
+
+    def test_widening_allowed_does_not_excuse_its_own_edit(
+            self, registered_tool, monkeypatch, capsys):
+        _set_registry(registered_tool, allowed=[
+            ".vendored/pkg/tool/settings.json", ".vendored/pkg/tool/run"])
+        (registered_tool / ".vendored/pkg/tool/run").write_text("v2\n")
+        _git(registered_tool, "commit", "-q", "-am", "widen allowed, use it")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        out = capsys.readouterr().out
+        assert ("  tool:\n    - .vendored/manifests/tool.registry\n"
+                "    - .vendored/pkg/tool/run\n") in out
+
+    def test_widening_allowed_in_the_config_block_is_not_read(
+            self, git_repo, monkeypatch, capsys):
+        """No .registry: the _vendor block in the config is the registry;
+        the base's still decides what is allowed."""
+        config = git_repo / ".vendored/configs/tool.json"
+        raw = json.loads(config.read_text())
+        raw["_vendor"]["allowed"].append(".vendored/pkg/tool/run")
+        config.write_text(json.dumps(raw))
+        (git_repo / ".vendored/pkg/tool/run").write_text("v2\n")
+        _git(git_repo, "commit", "-q", "-am", "widen allowed, use it")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        assert "  tool:\n    - .vendored/pkg/tool/run\n" in \
+            capsys.readouterr().out
+
+    def test_install_branch_set_to_its_own_branch_is_still_checked(
+            self, registered_tool, monkeypatch, capsys):
+        _set_registry(registered_tool, install_branch="feature")
+        (registered_tool / ".vendored/pkg/tool/run").write_text("v2\n")
+        _git(registered_tool, "commit", "-q", "-am", "claim the install branch")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        out = capsys.readouterr().out
+        assert "    - .vendored/manifests/tool.registry\n" in out
+        assert "    - .vendored/pkg/tool/run\n" in out
+
+    def test_install_branch_in_the_config_block_is_not_read(
+            self, git_repo, monkeypatch, capsys):
+        config = git_repo / ".vendored/configs/tool.json"
+        raw = json.loads(config.read_text())
+        raw["_vendor"]["install_branch"] = "feature"
+        config.write_text(json.dumps(raw))
+        (git_repo / ".vendored/pkg/tool/run").write_text("v2\n")
+        _git(git_repo, "commit", "-q", "-am", "claim the install branch")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        assert "    - .vendored/pkg/tool/run\n" in capsys.readouterr().out
+
+    def test_staged_registry_change_is_judged_against_head(
+            self, registered_tool, monkeypatch, capsys):
+        """--staged: the base is HEAD, so the committed registry decides."""
+        _set_registry(registered_tool, install_branch="feature",
+                      allowed=[".vendored/pkg/tool/run"])
+        (registered_tool / ".vendored/pkg/tool/run").write_text("v2\n")
+        _git(registered_tool, "add", "-A")
+        assert _run_main(monkeypatch, "--staged") == 1
+        out = capsys.readouterr().out
+        assert "    - .vendored/manifests/tool.registry\n" in out
+        assert "    - .vendored/pkg/tool/run\n" in out
+
+    def test_install_branch_rewriting_the_registry_is_clean(
+            self, registered_tool, monkeypatch, capsys):
+        """An update on the base's install branch may rewrite the registry,
+        even to a new install_branch and allowed list."""
+        _git(registered_tool, "checkout", "-q", "-b", "chore/install-tool-v2")
+        _set_registry(registered_tool, install_branch="chore/update-tool",
+                      allowed=[".vendored/pkg/tool/run"])
+        _write(registered_tool, ".vendored/manifests/tool.post-installed",
+               "2.0.0\n")
+        _write(registered_tool, ".vendored/manifests/tool.deps", "other\nx\n")
+        (registered_tool / ".vendored/pkg/tool/run").write_text("v2\n")
+        _git(registered_tool, "commit", "-q", "-am", "install tool v2")
+        assert _run_main(monkeypatch, "--base", "main") == 0
+        assert "No vendor file violations detected." in capsys.readouterr().out
+
+    def test_new_install_branch_is_not_trusted_before_it_lands(
+            self, registered_tool, monkeypatch, capsys):
+        _git(registered_tool, "checkout", "-q", "-b", "chore/update-tool-v2")
+        _set_registry(registered_tool, install_branch="chore/update-tool")
+        (registered_tool / ".vendored/pkg/tool/run").write_text("v2\n")
+        _git(registered_tool, "commit", "-q", "-am", "install tool v2")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+
+    def test_vendor_new_on_the_branch_uses_its_head_registry(
+            self, git_repo, monkeypatch, capsys):
+        _git(git_repo, "checkout", "-q", "-b", "chore/install-fresh-v1")
+        _write(git_repo, ".vendored/configs/fresh.json", "{}\n")
+        _write(git_repo, ".vendored/manifests/fresh.registry", json.dumps(
+            {"repo": "o/fresh", "install_branch": "chore/install-fresh"}))
+        _write(git_repo, ".vendored/manifests/fresh.files",
+               ".vendored/pkg/fresh/run\n")
+        _write(git_repo, ".vendored/manifests/fresh.version", "1.0.0\n")
+        _write(git_repo, ".vendored/manifests/fresh.post-installed",
+               "1.0.0\n")
+        _write(git_repo, ".vendored/pkg/fresh/run", "fresh\n")
+        _git(git_repo, "add", "-A")
+        _git(git_repo, "commit", "-q", "-m", "install fresh")
+        assert _run_main(monkeypatch, "--base", "main") == 0
+        assert "No vendor file violations detected." in capsys.readouterr().out
+
+    def test_vendor_new_on_the_branch_uses_its_head_allowed(
+            self, git_repo, monkeypatch, capsys):
+        _write(git_repo, ".vendored/configs/fresh.json", "{}\n")
+        _write(git_repo, ".vendored/manifests/fresh.registry", json.dumps(
+            {"repo": "o/fresh", "install_branch": "chore/install-fresh",
+             "allowed": [".vendored/pkg/fresh/conf"]}))
+        _write(git_repo, ".vendored/manifests/fresh.files",
+               ".vendored/pkg/fresh/run\n.vendored/pkg/fresh/conf\n")
+        _write(git_repo, ".vendored/pkg/fresh/run", "fresh\n")
+        _write(git_repo, ".vendored/pkg/fresh/conf", "c\n")
+        _git(git_repo, "add", "-A")
+        _git(git_repo, "commit", "-q", "-m", "add fresh by hand")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        out = capsys.readouterr().out
+        assert "    - .vendored/pkg/fresh/run\n" in out
+        assert "    - .vendored/manifests/fresh.registry\n" in out
+        assert "fresh/conf" not in out
+
+    def test_check_vendor_prefers_the_base_config(self, tmp_repo):
+        head = {"install_branch": "feature", "allowed": ["a/**"],
+                "protected": ["a/**"]}
+        base = {"install_branch": "chore/install-x", "allowed": []}
+        assert check.check_vendor("x", head, ["a/f"], "feature") == []
+        assert check.check_vendor("x", head, ["a/f"], "feature",
+                                  base_config=base) == ["a/f"]
+        assert check.check_vendor("x", head, ["a/f"], "chore/install-x-v2",
+                                  base_config=base) == []
+
+
+class TestRemovalWithPostInstalled:
+    def test_removal_deletes_post_installed_and_passes(
+            self, two_vendors, monkeypatch, capsys):
+        _git(two_vendors, "checkout", "-q", "main")
+        _write(two_vendors, ".vendored/manifests/tool.post-installed",
+               "1.0.0\n")
+        _git(two_vendors, "add", "-A")
+        _git(two_vendors, "commit", "-q", "-m", "post-installed")
+        _git(two_vendors, "checkout", "-q", "-B", "chore/remove-tool")
+        _commit_removal(two_vendors)
+        assert not (two_vendors /
+                    ".vendored/manifests/tool.post-installed").exists()
+        assert _run_main(monkeypatch, "--base", "main") == 0
+        assert "No vendor file violations detected." in capsys.readouterr().out

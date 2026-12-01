@@ -385,9 +385,10 @@ Dependency modes (`--deps`):
 
 `.vendored/check` runs on every PR via `check-vendor.yml`:
 
-- Files listed in `.vendored/manifests/<vendor>.files` cannot be modified
+- Files listed in `.vendored/manifests/<vendor>.files` cannot be modified, nor the vendor's own `.files`, `.version`, `.commit`, `.registry`, `.deps`, `.post-installed` (and `.schema`) manifests
 - Exception: files matching `allowed` patterns in config can be edited
 - Exception: PRs from branches matching `install_branch` prefix bypass checks for that vendor
+- `allowed` and `install_branch` are read from the vendor's registry at the base branch (the registry on the branch only for a vendor new on it), so a pull request cannot widen the exemptions it is checked against; `.vendored/install --pr` names an update's branch from the registry as it was before the update
 - Fallback: for v1 vendors without manifests, config `protected` patterns are used
 
 This prevents accidental edits to vendor-managed files while allowing the automated update workflow to function.

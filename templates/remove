@@ -349,6 +349,7 @@ def get_files_to_remove(vendor_name):
         os.path.join(MANIFESTS_DIR, f"{vendor_name}.deps"),
         os.path.join(MANIFESTS_DIR, f"{vendor_name}.schema"),
         os.path.join(MANIFESTS_DIR, f"{vendor_name}.registry"),
+        os.path.join(MANIFESTS_DIR, f"{vendor_name}.post-installed"),
     ]
     shared = get_shared_files(vendor_name)
     return ([f for f in manifest_files if f not in shared]
