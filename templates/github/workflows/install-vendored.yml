@@ -16,7 +16,10 @@
 #     Required under CI: without it --pr fails before changing anything.
 #   - CICD_READ_TOKEN secret for private vendor repos (vendor.private: true);
 #     CICD_WRITE_TOKEN is used when it is not set
-#   - VENDOR_PAT secret: deprecated old name, still read
+#   - VENDOR_PAT secret: old name of CICD_READ_TOKEN / CICD_WRITE_TOKEN,
+#     still read for one release (the install log says so once)
+#   - Order: a private vendor is read with CICD_READ_TOKEN, CICD_WRITE_TOKEN,
+#     VENDOR_PAT; a public one with GITHUB_TOKEN, then GH_TOKEN
 
 name: Install Vendored
 

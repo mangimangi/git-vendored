@@ -34,14 +34,17 @@
 #   VENDOR_INSTALL_DIR - Target directory for vendor files (optional)
 #   CICD_READ_TOKEN  - Token that reads private repos (optional; first choice)
 #   CICD_WRITE_TOKEN - Token that may also write (optional; second choice)
-#   VENDOR_PAT       - Deprecated old name (optional; third choice)
-#   GH_TOKEN         - Auth token (optional; used when none of the above is set)
+#   VENDOR_PAT       - Old name of CICD_READ_TOKEN (optional; third choice;
+#                      the installer that runs install.sh says so, not this)
+#   GITHUB_TOKEN     - Auth token (optional; used when none of the above is set)
+#   GH_TOKEN         - Auth token (optional; last choice)
+#   This is the installer's token order (git-vendored's README, "Tokens").
 set -euo pipefail
 
 # ── Internal helpers ─────────────────────────────────────────────────────
 
 _vendor_auth_header() {
-    local token="${CICD_READ_TOKEN:-${CICD_WRITE_TOKEN:-${VENDOR_PAT:-${GH_TOKEN:-}}}}"
+    local token="${CICD_READ_TOKEN:-${CICD_WRITE_TOKEN:-${VENDOR_PAT:-${GITHUB_TOKEN:-${GH_TOKEN:-}}}}}"
     if [ -n "$token" ]; then
         echo "Authorization: token $token"
     fi

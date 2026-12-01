@@ -1,7 +1,9 @@
 """git-vendored reads a publisher's labels itself.
 
-A vendor's labels are `git-deps.labels.json` (format 1, as git-semver
-writes it) at the root of its default branch, read through git. `defect`
+A vendor's labels are `release-labels.json` (format 1) at the root of its
+default branch, read through git; for one release its old name
+`git-deps.labels.json` (as git-semver writes it today) is read when the new
+file is not there, said once on stderr. `defect`
 and `eol` rule a version out. Vendors are local repositories (file://
 URLs); nothing reaches the network.
 """
@@ -51,6 +53,7 @@ printf '%s\\n' "$VENDOR_INSTALL_DIR/tool.sh" > "$VENDOR_MANIFEST"
 def _fresh_run():
     """Each test is a new run: no source's labels are read yet."""
     inst._LABELS_READ.clear()
+    inst._LABELS_FROM.clear()
 
 
 @pytest.fixture
@@ -76,9 +79,12 @@ def make_tool(vendor_repo, name="tool", versions=("1.0.0", "1.1.0", "1.2.0"),
     return repo, shas
 
 
-def label(repo, labels):
+LABELS, OLD_LABELS = "release-labels.json", "git-deps.labels.json"
+
+
+def label(repo, labels, name=LABELS):
     """Commit a labels file: {tag: [(name, reason, fixed_in)]}."""
-    repo.write("git-deps.labels.json", labels_file(**{
+    repo.write(name, labels_file(**{
         tag: [(n, r, f, "0" * 40) for n, r, f in entries]
         for tag, entries in labels.items()}))
     repo.commit("labels")
@@ -267,7 +273,7 @@ class TestLatest:
         assert (f"{repo.url}: passed over 1.1.0 (newer than 1.0.0): eol: "
                 "unsupported") in out
         assert out.index("passed over 1.2.0") < out.index("passed over 1.1.0")
-        assert "git-deps" not in out.replace("git-deps.labels.json", "")
+        assert "git-deps" not in out
 
     def test_no_file_installs_the_newest_tag(self, vendor_repo, adopter,
                                              monkeypatch, capsys):
@@ -339,7 +345,7 @@ class TestNamed:
         assert exc.value.code == 1
         out = capsys.readouterr().out
         assert (f"::error::{repo.url} 1.1.0 is ruled out by a label "
-                f"(git-deps.labels.json of {repo.url}):") in out
+                f"(release-labels.json of {repo.url}):") in out
         assert "  defect: no install works (fixed in 1.2.0)" in out
         assert ("To install it anyway, name it with --version 1.1.0 "
                 "--allow-labelled. Nothing was changed.") in out
@@ -412,15 +418,16 @@ class TestNamed:
 
 
 class TestUnreadableLabels:
+    @pytest.mark.parametrize("name", [LABELS, OLD_LABELS])
     @pytest.mark.parametrize("text, why", [
-        ("{not json", "git-deps.labels.json is not valid JSON"),
+        ("{not json", "{name} is not valid JSON"),
         (json.dumps({"format": 2, "versions": {}}),
-         "git-deps.labels.json has format 2; this installer reads format 1"),
+         "{name} has format 2; this installer reads format 1"),
     ])
     def test_not_installed_and_says_why(self, vendor_repo, adopter,
-                                        monkeypatch, capsys, text, why):
+                                        monkeypatch, capsys, text, why, name):
         repo, _ = make_tool(vendor_repo)
-        repo.write("git-deps.labels.json", text)
+        repo.write(name, text)
         repo.commit("labels")
         before = porcelain(adopter)
         with pytest.raises(SystemExit) as exc:
@@ -428,9 +435,91 @@ class TestUnreadableLabels:
         assert exc.value.code == 1
         out = capsys.readouterr().out
         assert (f"::error::Cannot read the labels of {repo.url} "
-                "(git-deps.labels.json), so") in out
-        assert why in out
+                f"({name}), so") in out
+        assert why.format(name=name) in out
         assert porcelain(adopter) == before
+
+    def test_unfetchable_names_both_files(self, tmp_path, monkeypatch,
+                                          capsys):
+        url = (tmp_path / "missing").as_uri()
+        monkeypatch.setattr(inst, "list_tags", lambda *a: {})
+        with pytest.raises(inst.VendorUnreadable):
+            inst.resolve_version(url, url, "latest", "")
+        assert ("(release-labels.json or git-deps.labels.json)"
+                in capsys.readouterr().out)
+
+
+# ── the old name git-deps.labels.json, read for one release ───────────────
+
+NOTICE = ("git-vendored: git-deps.labels.json (read from {url}) is the old "
+          "name of release-labels.json; it is still read for this release: "
+          "use release-labels.json instead")
+
+
+def naming_new(err):
+    return [line for line in err.splitlines() if LABELS in line]
+
+
+class TestOldLabelsName:
+    def test_only_new(self, vendor_repo, adopter, monkeypatch, capsys):
+        repo, _ = make_tool(vendor_repo)
+        label(repo, {"v1.2.0": [("defect", "bad", None)]})
+        _main(monkeypatch, repo.url)
+        assert version(adopter) == "1.1.0"
+        assert naming_new(capsys.readouterr().err) == []
+
+    def test_only_old_works_and_is_said_once(self, vendor_repo, adopter,
+                                              monkeypatch, capsys):
+        tool, _ = make_tool(vendor_repo, "tool")
+        other, _ = make_tool(vendor_repo, "other")
+        _main(monkeypatch, tool.url, "--version", "1.0.0")
+        _main(monkeypatch, other.url, "--version", "1.0.0")
+        label(tool, {"v1.2.0": [("defect", "bad", None)]}, OLD_LABELS)
+        label(other, {"v1.2.0": [("eol", "old", None)]}, OLD_LABELS)
+        capsys.readouterr()
+        inst._OLD_NAMES_SAID.clear()  # a new process
+        _main(monkeypatch, "all")
+        assert version(adopter, "tool") == "1.1.0"
+        assert version(adopter, "other") == "1.1.0"
+        out, err = capsys.readouterr()
+        assert len(naming_new(err)) == 1
+        assert naming_new(err)[0] in (NOTICE.format(url=tool.url),
+                                      NOTICE.format(url=other.url))
+        assert f"passed over 1.2.0 (newer than 1.1.0): defect: bad" in out
+
+    def test_old_name_in_refusal(self, vendor_repo, adopter, monkeypatch,
+                                 capsys):
+        repo, _ = make_tool(vendor_repo)
+        label(repo, {"v1.1.0": [("defect", "bad", None)]}, OLD_LABELS)
+        with pytest.raises(SystemExit):
+            _main(monkeypatch, repo.url, "--version", "1.1.0")
+        assert (f"(git-deps.labels.json of {repo.url}):"
+                in capsys.readouterr().out)
+
+    def test_both_new_wins_and_old_not_read(self, vendor_repo, adopter,
+                                            monkeypatch, capsys):
+        repo, _ = make_tool(vendor_repo)
+        repo.write(OLD_LABELS, "{broken: not read")
+        label(repo, {"v1.2.0": [("defect", "bad", None)]})
+        calls = []
+        real = subprocess.run
+
+        def spy(cmd, *args, **kwargs):
+            calls.append(cmd)
+            return real(cmd, *args, **kwargs)
+        monkeypatch.setattr(inst.subprocess, "run", spy)
+        assert inst.read_labels(repo.url, "")[0]["v1.2.0"][0]["name"] == \
+            "defect"
+        shown = [c for c in calls if "show" in c]
+        assert shown and all(f"FETCH_HEAD:{LABELS}" in c for c in shown)
+        assert inst.labels_file_of(repo.url) == LABELS
+        assert naming_new(capsys.readouterr().err) == []
+
+    def test_neither(self, vendor_repo, adopter, monkeypatch, capsys):
+        repo, _ = make_tool(vendor_repo)
+        _main(monkeypatch, repo.url)
+        assert version(adopter) == "1.2.0"
+        assert naming_new(capsys.readouterr().err) == []
 
 
 class TestAll:

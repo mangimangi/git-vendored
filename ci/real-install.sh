@@ -37,10 +37,11 @@
 #              label and `fixed in $FIXED_IN`, and leaves `git status
 #              --porcelain` unchanged. Then `.vendored/install git-vendored`
 #              (latest) installs the version this script computes from the
-#              tags and git-deps.labels.json read through git (the newest
+#              tags and labels read through git (release-labels.json,
+#              else git-deps.labels.json, as the installer reads them; the newest
 #              vX.Y.Z no `defect` or `eol` label rules out), never 0.0.32 or
 #              0.0.33 (the labelled history).
-#   override - with no git-deps anywhere, GIT_DEPS_OVERRIDES set to
+#   override - with no git-deps anywhere, VENDORED_OVERRIDES set to
 #              override git-vendored ($GV_URL, by its source URL) to the
 #              commit at the head of its main branch (read with `git
 #              ls-remote`). The candidate's installer, run from the checkout
@@ -48,6 +49,9 @@
 #              `git-vendored --pr` before changing anything, then installs
 #              git-vendored at that commit: the manifest's version and
 #              .commit are the sha, and the override line is printed.
+#              The new name is used here (this commit's code reads it); the
+#              cases below keep the old GIT_DEPS_OVERRIDES, which a released
+#              git-vendored's handover reads, so they prove it still works.
 #              That install writes main's .vendored/install, so the
 #              candidate re-execs it (--post-install-only): the line,
 #              printed before, must be flushed first or it is lost when
@@ -275,15 +279,16 @@ tag_commit() {
 }
 
 # expected_latest: the newest v<X.Y.Z> of git-vendored no `defect` or `eol`
-# label in its git-deps.labels.json (read from its default branch through
-# git) rules out, without the v.
+# label in its release-labels.json, else git-deps.labels.json (read from its
+# default branch through git), rules out, without the v.
 expected_latest() {
     local dir=".git/gv-labels"
     rm -rf "$dir"
     git init -q "$dir"
     git -C "$dir" fetch -q --depth 1 "$GV_URL" HEAD \
         || fail "cannot fetch the default branch of $GV_URL"
-    git -C "$dir" show FETCH_HEAD:git-deps.labels.json > "$dir.json" 2>/dev/null \
+    git -C "$dir" show FETCH_HEAD:release-labels.json > "$dir.json" 2>/dev/null \
+        || git -C "$dir" show FETCH_HEAD:git-deps.labels.json > "$dir.json" 2>/dev/null \
         || echo '{"format": 1, "versions": {}}' > "$dir.json"
     git ls-remote --tags --refs "$GV_URL" | python3 -c '
 import json, re, sys
@@ -444,17 +449,17 @@ case_override() {
     sha="$(git ls-remote "$GV_URL" refs/heads/main)"
     sha="${sha%%[[:space:]]*}"
     [ -n "$sha" ] || fail "cannot read the head of $GV_URL main"
-    export GIT_DEPS_OVERRIDES="$GV_URL=$sha"
+    export VENDORED_OVERRIDES="$GV_URL=$sha"
     before="$(git status --porcelain)"
     if run_logged "$log" python3 "$CHECKOUT/templates/install" git-vendored --pr; then
         fail "--pr under an override was not refused"
     fi
-    expect_in "$log" "--pr is refused while GIT_DEPS_OVERRIDES is set"
+    expect_in "$log" "--pr is refused while VENDORED_OVERRIDES is set"
     [ "$(git status --porcelain)" = "$before" ] \
         || fail "the refused --pr changed the working tree"
     run_logged "$log" python3 "$CHECKOUT/templates/install" git-vendored \
         || fail "install of git-vendored at the override failed"
-    unset GIT_DEPS_OVERRIDES
+    unset VENDORED_OVERRIDES
     expect_in "$log" "installing override $sha ($sha)"
     have="$(cat .vendored/manifests/git-vendored.version)"
     [ "$have" = "$sha" ] || fail "git-vendored's version is $have, expected the override $sha"

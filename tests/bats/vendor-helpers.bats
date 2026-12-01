@@ -73,6 +73,21 @@ run_lib() {
     [ "$output" = "Authorization: token tok" ]
 }
 
+@test "auth header: GITHUB_TOKEN before GH_TOKEN, after the private names (the installer's order)" {
+    export GITHUB_TOKEN=gt GH_TOKEN=tok
+    run_lib '_vendor_auth_header'
+    [ "$output" = "Authorization: token gt" ]
+    export VENDOR_PAT=pat
+    run_lib '_vendor_auth_header'
+    [ "$output" = "Authorization: token pat" ]
+}
+
+@test "auth header: VENDOR_PAT used, and nothing said about its old name" {
+    export VENDOR_PAT=pat
+    run env PATH="$RUN_PATH" bash -c 'source "$0"; _vendor_auth_header 2>&1' "$LIB"
+    [ "$output" = "Authorization: token pat" ]
+}
+
 @test "auth header: VENDOR_PAT alone" {
     export VENDOR_PAT=pat
     run_lib '_vendor_auth_header'

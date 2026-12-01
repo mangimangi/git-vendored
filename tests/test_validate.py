@@ -34,20 +34,43 @@ val = _import_validate()
 # ── Tests: get_auth_token ────────────────────────────────────────────────
 
 class TestGetAuthToken:
-    def test_prefers_gh_token(self, monkeypatch):
-        monkeypatch.setenv("GH_TOKEN", "gh-tok")
-        monkeypatch.setenv("GITHUB_TOKEN", "github-tok")
-        assert val.get_auth_token() == "gh-tok"
+    # The installer's order (README, "Tokens"): private names, then public.
+    @pytest.mark.parametrize("env, expected", [
+        ({"GH_TOKEN": "gh-tok"}, "gh-tok"),
+        ({"GH_TOKEN": "gh-tok", "GITHUB_TOKEN": "github-tok"}, "github-tok"),
+        ({"VENDOR_PAT": "o", "GITHUB_TOKEN": "github-tok"}, "o"),
+        ({"CICD_WRITE_TOKEN": "w", "VENDOR_PAT": "o"}, "w"),
+        ({"CICD_READ_TOKEN": "r", "CICD_WRITE_TOKEN": "w", "VENDOR_PAT": "o",
+          "GITHUB_TOKEN": "github-tok", "GH_TOKEN": "gh-tok"}, "r"),
+        ({"CICD_READ_TOKEN": "", "GITHUB_TOKEN": "", "GH_TOKEN": "gh-tok"},
+         "gh-tok"),
+    ])
+    def test_token_order(self, monkeypatch, env, expected):
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        assert val.get_auth_token() == expected
 
-    def test_falls_back_to_github_token(self, monkeypatch):
-        monkeypatch.delenv("GH_TOKEN", raising=False)
-        monkeypatch.setenv("GITHUB_TOKEN", "github-tok")
-        assert val.get_auth_token() == "github-tok"
-
-    def test_returns_none_when_no_token(self, monkeypatch):
-        monkeypatch.delenv("GH_TOKEN", raising=False)
-        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+    def test_returns_none_when_no_token(self):
         assert val.get_auth_token() is None
+
+    def test_only_new_read_name(self, monkeypatch, capsys):
+        monkeypatch.setenv("CICD_READ_TOKEN", "r")
+        assert val.get_auth_token() == "r"
+        assert capsys.readouterr().err == ""
+
+    def test_only_old_name_works_and_is_said_once(self, monkeypatch, capsys):
+        monkeypatch.setenv("VENDOR_PAT", "o")
+        assert val.get_auth_token() == "o"
+        assert val.get_auth_token() == "o"
+        assert capsys.readouterr().err.splitlines() == [
+            "git-vendored: VENDOR_PAT is the old name of CICD_READ_TOKEN; it "
+            "is still read for this release: use CICD_READ_TOKEN instead"]
+
+    def test_both_new_wins(self, monkeypatch, capsys):
+        monkeypatch.setenv("VENDOR_PAT", "o")
+        monkeypatch.setenv("CICD_READ_TOKEN", "r")
+        assert val.get_auth_token() == "r"
+        assert capsys.readouterr().err == ""
 
 
 # ── Tests: ValidationResult ──────────────────────────────────────────────
@@ -545,11 +568,10 @@ class TestTokenSelection:
                     "GIT_CONFIG_GLOBAL", "GIT_CONFIG_NOSYSTEM"):
                 monkeypatch.delenv(key)
 
-    def test_gh_token_wins_and_goes_to_git_as_header(self, vendor_repo,
-                                                     monkeypatch, capsys):
+    def test_gh_token_goes_to_git_as_header(self, vendor_repo,
+                                            monkeypatch, capsys):
         repo = _vendor(vendor_repo)
         monkeypatch.setenv("GH_TOKEN", "gh-tok")
-        monkeypatch.setenv("GITHUB_TOKEN", "github-tok")
         calls = self._envs(monkeypatch)
         assert val.validate(repo.url) == 0
         git_calls = [(c, k) for c, k in calls if c[0] == "git" and "-C" not in c]

@@ -255,7 +255,17 @@ class TestProposes:
         monkeypatch.setenv("VENDOR_PAT", "old-pat-value")
         run_main(monkeypatch, "tool", "--pr")
         assert gh[0]["env"]["GH_TOKEN"] == "old-pat-value"
-        assert "old-pat-value" not in all_output(capsys)
+        out, err = capsys.readouterr()
+        assert "old-pat-value" not in out + err
+        assert [line for line in err.splitlines()
+                if "CICD_WRITE_TOKEN" in line] == [
+            "git-vendored: VENDOR_PAT is the old name of CICD_WRITE_TOKEN; it "
+            "is still read for this release: use CICD_WRITE_TOKEN instead"]
+
+    def test_vendor_pat_said_once_a_run(self, monkeypatch, capsys):
+        monkeypatch.setenv("VENDOR_PAT", "old-pat-value")
+        assert rem.write_token() == rem.write_token() == "old-pat-value"
+        assert len(capsys.readouterr().err.splitlines()) == 1
 
     def test_configured_identity_is_used(self, repo, gh, monkeypatch):
         git(repo, "config", "user.email", "owner@example.invalid")
@@ -308,6 +318,15 @@ def _no_token(repo, monkeypatch):
 
 
 def _override(repo, monkeypatch):
+    monkeypatch.setenv("VENDORED_OVERRIDES", "tool=main")
+
+
+def _old_override(repo, monkeypatch):
+    monkeypatch.setenv("GIT_DEPS_OVERRIDES", "tool=main")
+
+
+def _both_overrides(repo, monkeypatch):
+    monkeypatch.setenv("VENDORED_OVERRIDES", "tool=main")
     monkeypatch.setenv("GIT_DEPS_OVERRIDES", "tool=main")
 
 
@@ -330,7 +349,11 @@ REFUSALS = {
     "local-branch": (_local_branch,
                      f"The branch {BRANCH} exists already in this repository"),
     "no-token": (_no_token, "--pr needs a write token: set CICD_WRITE_TOKEN"),
-    "override": (_override, "--pr is refused while GIT_DEPS_OVERRIDES is set"),
+    "override": (_override, "--pr is refused while VENDORED_OVERRIDES is set"),
+    "old-override": (_old_override,
+                     "--pr is refused while GIT_DEPS_OVERRIDES is set"),
+    "both-overrides": (_both_overrides, "--pr is refused while "
+                       "VENDORED_OVERRIDES and GIT_DEPS_OVERRIDES are set"),
     "detached": (_detached, "HEAD is detached"),
     "no-origin": (_no_origin, "cannot read origin"),
     "unreadable-origin": (_unreadable_origin, "cannot read origin"),
@@ -500,6 +523,8 @@ class TestFailuresRestore:
 # ── the code shared with install ──────────────────────────────────────────
 
 SHARED = ("WRITE_TOKEN_ENV", "LEGACY_TOKEN_ENV", "OVERRIDES_ENV",
+          "OLD_OVERRIDES_ENV", "_OLD_NAMES_SAID", "old_name_notice",
+          "_legacy_token", "overrides_names_set", "overrides_value",
           "WORKFLOWS_DIR", "write_token", "overrides_set",
           "staged_workflow_files", "unstage_workflow_files", "_auth_env",
           "_auth_header", "_scrub", "_push_url", "push_branch", "_gh_env",

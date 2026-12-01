@@ -16,9 +16,11 @@ Usage:
     file://); owner/repo means that repository on github.com.
 
 Environment:
-    GH_TOKEN / GITHUB_TOKEN - Token handed to git (and to the dry-run
-                              install.sh as GH_TOKEN) for private repos;
-                              with none, git reads anonymously
+    The token handed to git (and to the dry-run install.sh as GH_TOKEN) is
+    the first set of CICD_READ_TOKEN, CICD_WRITE_TOKEN, VENDOR_PAT (the old
+    name, said once on stderr), GITHUB_TOKEN, GH_TOKEN: the installer's
+    order for a private vendor, then for a public one (validate does not
+    know which the repository is). With none, git reads anonymously.
 """
 
 import argparse
@@ -52,8 +54,14 @@ INSTALL = _load_install()
 # ── Auth ─────────────────────────────────────────────────────────────────
 
 def get_auth_token():
-    """Resolve auth token from environment (GH_TOKEN, then GITHUB_TOKEN)."""
-    return os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN")
+    """The token to read the repository with, or None.
+
+    The installer's order: CICD_READ_TOKEN, CICD_WRITE_TOKEN, VENDOR_PAT
+    (its read_token, which says once that VENDOR_PAT is an old name), then
+    GITHUB_TOKEN, GH_TOKEN.
+    """
+    return (INSTALL.read_token() or os.environ.get("GITHUB_TOKEN")
+            or os.environ.get("GH_TOKEN") or None)
 
 
 def _gh_env(token):

@@ -48,6 +48,10 @@ echo "git $*" >> "$STUB_LOG"
 case "$*" in
     "-C .git/gv-labels fetch -q --depth 1 https://github.com/mangimangi/git-vendored.git HEAD")
         exit "${STUB_LABELS_FETCH_STATUS:-0}" ;;
+    "-C .git/gv-labels show FETCH_HEAD:release-labels.json")
+        [ -z "${STUB_NEW_LABELS:-}" ] && exit 128
+        printf '%s\n' "$STUB_NEW_LABELS"
+        exit 0 ;;
     "-C .git/gv-labels show FETCH_HEAD:git-deps.labels.json")
         [ -n "${STUB_NO_LABELS_FILE:-}" ] && exit 128
         printf '%s\n' "$STUB_LABELS"
@@ -197,11 +201,11 @@ case "$1" in
             > .vendored/manifests/git-semver.files
         ;;
     */templates/install)
-        echo "overrides=$GIT_DEPS_OVERRIDES" >> "$STUB_LOG"
-        sha="${GIT_DEPS_OVERRIDES##*=}"
+        echo "overrides=$VENDORED_OVERRIDES old=${GIT_DEPS_OVERRIDES:-}" >> "$STUB_LOG"
+        sha="${VENDORED_OVERRIDES##*=}"
         if [ "${3:-}" = "--pr" ]; then
             [ -n "${STUB_PR_ALLOWED:-}" ] && exit 0
-            echo "::error::--pr is refused while GIT_DEPS_OVERRIDES is set: x"
+            echo "::error::--pr is refused while VENDORED_OVERRIDES is set: x"
             exit 1
         fi
         mkdir -p .vendored/manifests
@@ -409,6 +413,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "python3 [.vendored/install] [git-vendored] cwd="
     logged "git init -q .git/gv-labels"
     logged "git -C .git/gv-labels fetch -q --depth 1 https://github.com/mangimangi/git-vendored.git HEAD"
+    logged "git -C .git/gv-labels show FETCH_HEAD:release-labels.json"
     logged "git -C .git/gv-labels show FETCH_HEAD:git-deps.labels.json"
     ! logged "git-deps resolve"
     [[ "$output" == *"git-vendored 0.0.33 refused, nothing changed"* ]]
@@ -445,6 +450,14 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     [[ "$output" == *"latest git-vendored is 0.2.0, past the labelled history"* ]]
 }
 
+@test "labelled: release-labels.json, when there, is read and the old file is not" {
+    run_step STUB_NEW_LABELS='{"format": 1, "versions": {}}' STUB_GV_INSTALLS=0.2.0
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"latest git-vendored is 0.2.0, past the labelled history"* ]]
+    logged "git -C .git/gv-labels show FETCH_HEAD:release-labels.json"
+    ! logged "git -C .git/gv-labels show FETCH_HEAD:git-deps.labels.json" || false
+}
+
 @test "labelled: every release labelled fails the step" {
     run_step STUB_LABELS='{"format": 1, "versions": {"v0.2.0": [{"name": "eol"}], "v0.1.0": [{"name": "defect"}], "v0.0.9": [{"name": "defect"}]}}'
     [ "$status" -eq 1 ]
@@ -464,7 +477,8 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "git ls-remote https://github.com/mangimangi/git-vendored.git refs/heads/main"
     logged "python3 [$WORK/templates/install] [git-vendored] [--pr]"
     logged "python3 [$WORK/templates/install] [git-vendored] cwd="
-    logged "overrides=https://github.com/mangimangi/git-vendored.git=$HEAD_SHA"
+    # The new name: this commit's installer reads it; the old is not set.
+    logged "overrides=https://github.com/mangimangi/git-vendored.git=$HEAD_SHA old="
     [[ "$output" == *"git-vendored installed at override $HEAD_SHA"* ]]
     [[ "$output" == *"anonymous run, case override, passed"* ]]
     # The override is never set for the other cases' single installs.
