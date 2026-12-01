@@ -605,3 +605,87 @@ class TestTokenSelection:
         assert not any("Authorization" in value
                        for env in envs for key, value in env.items()
                        if key.startswith("GIT_CONFIG_VALUE_"))
+
+
+# ── Tests: a package of a repository (gv-38d8.5) ────────────────────────
+
+PACKAGE_SCRIPT = (
+    "#!/bin/bash\n"
+    "set -euo pipefail\n"
+    "[ \"$VENDOR_PACKAGE\" = pkg ] || exit 7\n"
+    "[ \"$VENDOR_REF\" = pkg/v2.0.0 ] || exit 8\n"
+    "[ \"$VENDOR_INSTALL_DIR\" = .vendored/pkg/pkg ] || exit 9\n"
+    "source \"$VENDOR_LIB\"\n"
+    "fetch_file tool \"$VENDOR_INSTALL_DIR/tool\" +x\n"
+)
+
+
+def _suite(vendor_repo, with_installer=True):
+    """Root vendor at v1.0.0 and package pkg at pkg/v1.0.0, pkg/v2.0.0."""
+    repo = vendor_repo("suite")
+    repo.write("install.sh", GOOD_SCRIPT)
+    repo.write("tool", "root\n")
+    repo.write("pkg/tool", "package\n")
+    if with_installer:
+        repo.write("pkg/install.sh", PACKAGE_SCRIPT.replace("v2.0.0",
+                                                            "v1.0.0"))
+    repo.commit("one")
+    repo.tag("v1.0.0")
+    repo.tag("pkg/v1.0.0")
+    if with_installer:
+        repo.write("pkg/install.sh", PACKAGE_SCRIPT)
+    repo.write("pkg/tool", "package 2\n")
+    repo.commit("two")
+    repo.tag("pkg/v2.0.0")
+    return repo
+
+
+class TestValidatePackage:
+    def test_package_passes(self, vendor_repo, capsys):
+        repo = _suite(vendor_repo)
+        assert val.validate(f"{repo.url}:pkg") == 0, capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert f"Validating vendor contract: {repo.url}:pkg" in out
+        assert "  [PASS] install.sh exists (pkg/install.sh)" in out
+        assert "  [PASS] Version resolvable (2.0.0)" in out
+        assert "Result: PASS (8/8 checks passed)" in out
+
+    @pytest.mark.parametrize("version", ["1.0.0", "v1.0.0"])
+    def test_package_named_version(self, vendor_repo, capsys, version):
+        repo = _suite(vendor_repo)
+        assert val.validate(f"{repo.url}:pkg", version) == 0, \
+            capsys.readouterr().out
+        assert "  [PASS] Version resolvable (1.0.0)" in capsys.readouterr().out
+
+    def test_root_of_the_same_repository_is_unaffected(self, vendor_repo,
+                                                       capsys):
+        repo = _suite(vendor_repo)
+        assert val.validate(repo.url) == 0, capsys.readouterr().out
+        assert "  [PASS] Version resolvable (1.0.0)" in capsys.readouterr().out
+
+    def test_package_without_install_sh_fails_naming_it(self, vendor_repo,
+                                                        capsys):
+        repo = _suite(vendor_repo, with_installer=False)
+        assert val.validate(f"{repo.url}:pkg") == 1
+        out = capsys.readouterr().out
+        assert (f"  [FAIL] install.sh exists -- no pkg/install.sh for "
+                f"package pkg of {repo.url}") in out
+
+    def test_package_without_tags_fails_naming_the_series(self, vendor_repo,
+                                                          capsys):
+        repo = _suite(vendor_repo)
+        assert val.validate(f"{repo.url}:other") == 1
+        out = capsys.readouterr().out
+        assert "no version tags found in the series other/vX.Y.Z" in out
+
+    def test_invalid_address(self, capsys):
+        assert val.validate("owner/repo:-x") == 1
+        assert "Invalid vendor address" in capsys.readouterr().out
+
+    def test_root_dry_run_clears_vendor_package(self, vendor_repo, capsys,
+                                                monkeypatch):
+        monkeypatch.setenv("VENDOR_PACKAGE", "pkg")
+        repo = _vendor(vendor_repo, script=GOOD_SCRIPT.replace(
+            "#!/bin/bash\n", "#!/bin/bash\n[ -z \"${VENDOR_PACKAGE+x}\" ] "
+            "|| exit 5\n"))
+        assert val.validate(repo.url) == 0, capsys.readouterr().out

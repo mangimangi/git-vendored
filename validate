@@ -134,18 +134,37 @@ def check_repo_exists(repo, token, result):
     return tags
 
 
-def resolve(tags, requested_version):
-    """Resolve a version as an install does: (Resolved, None) or (None, why)."""
-    return INSTALL.pick_version(tags, requested_version or "latest")
+def resolve(tags, requested_version, package=None):
+    """Resolve a version as an install does: (Resolved, None) or (None, why).
+
+    For a package, in its own series `<package>/vX.Y.Z`.
+    """
+    requested = requested_version or "latest"
+    if (requested.startswith("v")
+            and INSTALL._parse_version(requested[1:]) is not None):
+        requested = requested[1:]
+    resolved, why = INSTALL.pick_version(tags, requested,
+                                         INSTALL.package_prefix(package))
+    if resolved is None and package:
+        why += f" in the series {package}/vX.Y.Z"
+    return resolved, why
 
 
-def check_install_sh_exists(repo, checkout, result):
-    """Check 2: install.sh exists at repo root, at the version's tag."""
-    if checkout is None or not os.path.isfile(
-            os.path.join(checkout, "install.sh")):
-        result.failed("install.sh exists", f"no install.sh at root of {repo}")
+def check_install_sh_exists(repo, checkout, result, package=None):
+    """Check 2: the installer exists at the version's tag: install.sh at
+    the repo root, or <package>/install.sh for a package."""
+    path = INSTALL.installer_path(package)
+    if checkout is None or not os.path.isfile(os.path.join(checkout, path)):
+        if package:
+            why = f"no {path} for package {package} of {repo}"
+        else:
+            why = f"no install.sh at root of {repo}"
+        result.failed("install.sh exists", why)
         return False
-    result.passed("install.sh exists")
+    if package:
+        result.passed("install.sh exists", path)
+    else:
+        result.passed("install.sh exists")
     return True
 
 
@@ -160,10 +179,11 @@ def check_version_resolvable(resolved, reason, result):
 
 # ── Collect-and-report checks (4-8) ─────────────────────────────────────
 
-def read_install_sh(checkout):
-    """Read install.sh from the vendor checkout, or None."""
+def read_install_sh(checkout, package=None):
+    """Read the installer from the vendor checkout, or None."""
     try:
-        with open(os.path.join(checkout, "install.sh")) as f:
+        with open(os.path.join(checkout,
+                               INSTALL.installer_path(package))) as f:
             return f.read()
     except (OSError, UnicodeDecodeError):
         return None
@@ -207,12 +227,13 @@ def check_syntax_valid(script_content, result):
 
 
 def run_dryrun_install(repo, version, script_content, token, result,
-                       checkout=None, ref=None):
+                       checkout=None, ref=None, package=None):
     """Checks 6-8: Dry-run install in sandbox, manifest written, files exist.
 
     With `checkout`, install.sh gets VENDOR_CHECKOUT and VENDOR_LIB (this
     repository's helper library), so a vendor using the helpers validates
-    from the checkout without the network.
+    from the checkout without the network. A package's installer gets
+    VENDOR_PACKAGE and its full tag as VENDOR_REF, as an install gives it.
     """
     if script_content is None:
         result.failed("Dry-run install", "could not download install.sh")
@@ -223,7 +244,7 @@ def run_dryrun_install(repo, version, script_content, token, result,
     sandbox = tempfile.mkdtemp(prefix="gv-validate-")
     try:
         # Set up sandbox paths
-        vendor_name = INSTALL.vendor_name_for(repo)
+        vendor_name = INSTALL.vendor_name_for(repo, package)
         install_dir = os.path.join(".vendored", "pkg", vendor_name)
         manifest_file = os.path.join(sandbox, "manifest.files")
         script_path = os.path.join(sandbox, "install.sh")
@@ -240,7 +261,11 @@ def run_dryrun_install(repo, version, script_content, token, result,
         # Build environment
         env = _gh_env(token)
         env["VENDOR_REPO"] = repo
-        env["VENDOR_REF"] = ref or f"v{version}"
+        env["VENDOR_REF"] = ref or f"{INSTALL.package_prefix(package)}v{version}"
+        if package:
+            env["VENDOR_PACKAGE"] = package
+        else:
+            env.pop("VENDOR_PACKAGE", None)
         env["VENDOR_MANIFEST"] = manifest_file
         env["VENDOR_INSTALL_DIR"] = install_dir
         if checkout:
@@ -312,11 +337,22 @@ def _fetch(stack, repo, resolved, token):
 
 
 def validate(repo, requested_version=None):
-    """Run all validation checks against a repo. Returns exit code."""
+    """Run all validation checks against a vendor address. Returns exit code.
+
+    The address is a repository (its root vendor) or `owner/repo:package`
+    (`<url>:package`), whose installer, tag series and manifest are checked
+    as a root vendor's are.
+    """
+    address = repo
+    try:
+        repo, package = INSTALL.parse_address(address)
+    except INSTALL.AddressError as e:
+        print(f"\nInvalid vendor address: {e}")
+        return 1
     token = get_auth_token()
     result = ValidationResult()
 
-    print(f"\nValidating vendor contract: {repo}\n")
+    print(f"\nValidating vendor contract: {address}\n")
 
     # Fail-fast checks (1-3), reported in that order. Check 2 is evaluated
     # at the resolved tag, so the version is resolved (silently) first.
@@ -325,7 +361,7 @@ def validate(repo, requested_version=None):
         print(f"\n{result.summary()}")
         return 1
 
-    resolved, reason = resolve(tags, requested_version)
+    resolved, reason = resolve(tags, requested_version, package)
     if resolved is None:
         result.failed("install.sh exists", "skipped (no version)")
         check_version_resolvable(resolved, reason, result)
@@ -334,18 +370,19 @@ def validate(repo, requested_version=None):
 
     with contextlib.ExitStack() as stack:
         checkout = _fetch(stack, repo, resolved, token)
-        if not check_install_sh_exists(repo, checkout, result):
+        if not check_install_sh_exists(repo, checkout, result, package):
             print(f"\n{result.summary()}")
             return 1
         version = check_version_resolvable(resolved, reason, result)
 
-        script_content = read_install_sh(checkout)
+        script_content = read_install_sh(checkout, package)
 
         # Collect-and-report checks (4-8)
         check_valid_shebang(script_content, result)
         check_syntax_valid(script_content, result)
         run_dryrun_install(repo, version, script_content, token, result,
-                           checkout=checkout, ref=resolved.tag)
+                           checkout=checkout, ref=resolved.tag,
+                           package=package)
 
     print(f"\n{result.summary()}")
     return 0 if result.all_passed else 1
@@ -356,7 +393,8 @@ def main():
         description="Validate whether a repo implements the git-vendored "
                     "vendor contract.")
     parser.add_argument("repo", help="Repo to validate: a git URL, or "
-                                     "owner/repo for github.com")
+                                     "owner/repo for github.com; either "
+                                     "with :package for a package")
     parser.add_argument("--version", default="latest",
                         help="Version to validate against (default: latest)")
     args = parser.parse_args()

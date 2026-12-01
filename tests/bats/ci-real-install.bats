@@ -5,7 +5,8 @@
 # the anonymous and token runs, the copied extraheader, cleanup of the
 # scratch, failures, that a sentinel token never reaches the output, and the
 # eight cases (install, labelled, override, legacy, remove (with --pr),
-# upgrade, first, unreadable) with their failures.
+# upgrade, first, unreadable) and the four package cases (package,
+# package-labelled, package-override, package-bare) with their failures.
 
 load ci-helpers
 
@@ -57,6 +58,8 @@ case "$*" in
         printf '%s\n' "$STUB_LABELS"
         exit 0 ;;
     "init -q .") mkdir -p .git ;;
+    "init -q -b main "*/vendor-suite) mkdir -p "$5" ;;
+    "-C "*"/vendor-suite "*" rev-parse "*) echo "suite-${!#}" ;;
     "rev-parse HEAD") echo "install-commit-sha" ;;
     "symbolic-ref --short HEAD") echo "${STUB_NOW_ON:-main}" ;;
     "--git-dir "*" rev-parse refs/heads/chore/remove-"*"~1")
@@ -102,10 +105,71 @@ line="python3"
 for a in "$@"; do line+=" [$a]"; done
 printf '%s cwd=%s gh_token=%s others=%s\n' "$line" "$PWD" "${GH_TOKEN-<unset>}" \
     "${GITHUB_TOKEN-}${CICD_WRITE_TOKEN-}${CICD_READ_TOKEN-}${VENDOR_PAT-}" >> "$STUB_LOG"
+# stub_package <url> <name> <version> <commit>: a package vendor's
+# manifests and files, as the installer leaves them.
+stub_package() {
+    local d=".vendored/pkg/$2" m=".vendored/manifests/$2"
+    mkdir -p "$d" .vendored/manifests
+    echo "echo $2 ${STUB_PKG_TOOL:-$3}" > "$d/tool.sh"
+    echo "$2/v$3|${STUB_PKG_ENV:-$2}" > "$d/env.txt"
+    printf '%s\n' "$d/tool.sh" "$d/env.txt" ${STUB_PKG_EXTRA_FILE:-} > "$m.files"
+    echo "$3" > "$m.version"
+    echo "$4" > "$m.commit"
+    printf '{"repo": "%s", "package": "%s"}\n' "$1" "${STUB_PKG_RECORDS:-$2}" > "$m.registry"
+}
 case "$1" in
-    -c) exec "$REAL_PYTHON3" "$@" ;;
+    -c|-) exec "$REAL_PYTHON3" "$@" ;;
     .vendored/install)
         case "$2 ${3:-} ${4:-}" in
+            file://*/.git/vendor-suite*)
+                # The package cases' scratch vendor repository (built for
+                # real with the stub git: files, no commits or tags).
+                suite="${2#file://}"; suite="${suite%%:*}"
+                suite_url="file://$suite"
+                case "$2" in *:a|*:b) pkg="${2##*:}" ;; *) pkg="" ;; esac
+                if [ -z "$pkg" ]; then
+                    if [ ! -f "$suite/install.sh" ]; then
+                        [ -n "${STUB_BARE_INSTALLS:-}" ] && exit 0
+                        echo "::error::$suite_url has no installer at its root (install.sh); it releases packages: a, b"
+                        echo "  .vendored/install $suite_url:a"
+                        [ -n "${STUB_BARE_ONE:-}" ] || echo "  .vendored/install $suite_url:b"
+                        exit 1
+                    fi
+                    mkdir -p .vendored/manifests
+                    echo "${STUB_ROOT_VERSION:-1.1.0}" > .vendored/manifests/vendor-suite.version
+                    exit 0
+                fi
+                version="${4:-latest}"
+                labelled=""
+                [ -f "$suite/release-labels.json" ] && [ "$pkg" = a ] && labelled=1
+                if [ "$version" = 1.1.0 ] && [ -n "$labelled" ] && [ -z "${STUB_LABEL_IGNORED:-}" ]; then
+                    [ -n "${STUB_PKG_REFUSAL_CHANGES:-}" ] && touch .changed
+                    echo "::error::a a/v1.1.0 is ruled out by a label (release-labels.json of $suite_url):"
+                    exit 1
+                fi
+                if [ "$version" = latest ]; then
+                    version=1.1.0
+                    if [ -n "$labelled" ] && [ -z "${STUB_LABEL_IGNORED:-}" ]; then
+                        echo "a: passed over a/v1.1.0 (newer than a/v1.0.0): defect: real-install label (fixed in 1.2.0)"
+                        version=1.0.0
+                    fi
+                fi
+                stub_package "$suite_url" "$pkg" "$version" "suite-$pkg/v$version^{commit}"
+                exit 0 ;;
+            "a  "|"b  ")
+                # A package vendor by its name: update, or an override.
+                pkg="$2"
+                suite_url="$(sed -n 's/.*"repo": "\([^"]*\)".*/\1/p' ".vendored/manifests/$pkg.registry")"
+                if [ -n "${VENDORED_OVERRIDES:-}" ]; then
+                    sha="${VENDORED_OVERRIDES##*=}"
+                    [ "$pkg" = "${STUB_OVERRIDE_SKIPS:-}" ] && exit 0
+                    echo "::warning::$pkg: installing override $sha ($sha), not a release; labels not consulted"
+                    stub_package "$suite_url" "$pkg" "$sha" "$sha"
+                    [ "$pkg" = a ] && echo "echo unreleased" > .vendored/pkg/a/tool.sh
+                    exit 0
+                fi
+                stub_package "$suite_url" "$pkg" "${STUB_UPDATE_TO:-1.1.0}" "suite-$pkg/v${STUB_UPDATE_TO:-1.1.0}^{commit}"
+                exit 0 ;;
             "mangimangi/git-deps --version 0.2.0")
                 [ -n "${STUB_GD_FAIL:-}" ] && exit 6
                 mkdir -p .vendored/pkg/git-deps
@@ -224,6 +288,7 @@ case "$1" in
         echo "remove $2 $3" >> "$STUB_LOG"
         [ -n "${STUB_REMOVE_FAIL:-}" ] && exit 3
         [ -n "${STUB_REMOVE_KEEPS:-}" ] || rm -f ".vendored/manifests/$2."*
+        [ "$2" = a ] && [ -n "${STUB_PKG_REMOVE_KEEPS:-}" ] && echo x > .vendored/manifests/a.registry
         if [ "${3:-}" = "--pr" ]; then
             # The pull request call, made through the gh first on PATH (the
             # step's stub) with the write token, as templates/remove makes it.
@@ -269,11 +334,11 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "python3 [.vendored/check] [--base] [install-commit-sha]"
     logged "check branch=chore/install-git-semver head=chore/install-git-semver"
     logged "git init -q ."
-    [ "$(count 'python3 [.vendored/install]')" -eq 21 ]
+    [ "$(count 'python3 [.vendored/install]')" -eq 32 ]
     ! logged "gh_token=$SENTINEL"
-    [ "$(count 'gh_token=<unset> others=')" -eq 38 ]
-    [ "$(count 'commit -q -m')" -eq 18 ]
-    [ "$(count 'install.sh [7.8.9]')" -eq 4 ]
+    [ "$(count 'gh_token=<unset> others=')" -eq 56 ]
+    [ "$(count 'commit -q -m')" -eq 36 ]
+    [ "$(count 'install.sh [7.8.9]')" -eq 8 ]
     no_scratch_left
 }
 
@@ -286,10 +351,10 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     [[ "$output" != *"anonymous run only"* ]]
     [[ "$output" != *"$SENTINEL"* ]]
     [[ "$output" != *outer* ]]
-    [ "$(count 'gh_token=<unset> others=')" -eq 38 ]
-    [ "$(count "gh_token=$SENTINEL others=")" -eq 38 ]
+    [ "$(count 'gh_token=<unset> others=')" -eq 56 ]
+    [ "$(count "gh_token=$SENTINEL others=")" -eq 56 ]
     ! logged "others=outer"
-    [ "$(count 'install.sh [7.8.9]')" -eq 8 ]
+    [ "$(count 'install.sh [7.8.9]')" -eq 16 ]
     no_scratch_left
 }
 
@@ -297,14 +362,14 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     run_step CICD_WRITE_TOKEN=
     [ "$status" -eq 0 ]
     [[ "$output" == *"anonymous run only"* ]]
-    [ "$(count 'install.sh [7.8.9]')" -eq 4 ]
+    [ "$(count 'install.sh [7.8.9]')" -eq 8 ]
 }
 
 @test "the checkout's extraheader is copied into the scratch, its value never printed" {
     run_step CICD_WRITE_TOKEN="$SENTINEL"
     [ "$status" -eq 0 ]
     logged "git -C $WORK get-regexp"
-    [ "$(wc -l < "$STUB_GIT_CONFIG")" -eq 16 ]
+    [ "$(wc -l < "$STUB_GIT_CONFIG")" -eq 24 ]
     while IFS=$'\t' read -r dir key value; do
         [[ "$dir" == "$WORK/.real-install."* ]]
         [ "$key" = "http.https://github.com/.extraheader" ]
@@ -781,4 +846,132 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     run_step STUB_SEMVER_STAYS=1
     [ "$status" -eq 1 ]
     [[ "$output" == *"git-semver was not updated past 0.1.2 (it is at '0.1.2')"* ]]
+}
+
+# ── package vendors (gv-38d8.5) ─────────────────────────────────────────
+
+@test "package cases run by name in both runs" {
+    run_step CICD_WRITE_TOKEN="$SENTINEL"
+    [ "$status" -eq 0 ]
+    for name in package package-labelled package-override package-bare; do
+        [[ "$output" == *"real-install: anonymous run, case $name, passed"* ]]
+        [[ "$output" == *"real-install: token (CICD_WRITE_TOKEN) run, case $name, passed"* ]]
+    done
+    [[ "$output" != *"$SENTINEL"* ]]
+    no_scratch_left
+}
+
+@test "package: added at 1.0.0, updated, removed; the check on each branch" {
+    run_step
+    [ "$status" -eq 0 ]
+    logged "git init -q -b main $WORK/.real-install."
+    logged "python3 [.vendored/install] [file://$WORK/.real-install."
+    logged "/.git/vendor-suite:a] [--version] [1.0.0]"
+    logged "python3 [.vendored/install] [a] cwd="
+    logged "check branch=chore/install-a head=chore/install-a"
+    logged "remove a --force"
+    logged "check branch=chore/remove-a head=chore/remove-a"
+    [[ "$output" == *"real-install: package a 1.0.0 installed, manifests complete"* ]]
+    [[ "$output" == *"real-install: package a 1.1.0 installed, manifests complete"* ]]
+    [[ "$output" == *"real-install: package a added, updated and removed through git"* ]]
+}
+
+@test "package: an update to another version fails the step" {
+    run_step STUB_UPDATE_TO=1.0.1
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"a is at '1.0.1', expected 1.1.0"* ]]
+    [[ "$output" == *"case package, failed"* ]]
+}
+
+@test "package: an installer not given VENDOR_PACKAGE fails the step" {
+    run_step STUB_PKG_ENV=unset
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"a's installer was not given VENDOR_REF=a/v1.0.0, VENDOR_PACKAGE=a"* ]]
+}
+
+@test "package: the root's tool.sh installed for a package fails the step" {
+    run_step STUB_PKG_TOOL=root
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"a's tool.sh is not a/tool.sh at 1.0.0"* ]]
+}
+
+@test "package: a registry without the package fails the step" {
+    run_step STUB_PKG_RECORDS=other
+    [ "$status" -ne 0 ]
+    [[ "$output" == *".vendored/manifests/a.registry does not record repo and package"* ]]
+}
+
+@test "package: a file listed but missing fails the step" {
+    run_step STUB_PKG_EXTRA_FILE=.vendored/pkg/a/missing
+    [ "$status" -ne 0 ]
+    [[ "$output" == *".vendored/pkg/a/missing (in .vendored/manifests/a.files) is missing"* ]]
+}
+
+@test "package: a manifest left by the removal fails the step" {
+    run_step STUB_PKG_REMOVE_KEEPS=1
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"a.registry was not removed"* ]]
+}
+
+@test "package-labelled: refused for a, a passed over, b and the root at 1.1.0" {
+    run_step
+    [ "$status" -eq 0 ]
+    logged "/.git/vendor-suite:a] [--version] [1.1.0]"
+    logged "/.git/vendor-suite:b] cwd="
+    logged "/.git/vendor-suite] cwd="
+    [[ "$output" == *"::error::a a/v1.1.0 is ruled out by a label"* ]]
+    [[ "$output" == *"a: passed over a/v1.1.0 (newer than a/v1.0.0)"* ]]
+    [[ "$output" == *"real-install: a/v1.1.0 refused for a only; b and the root at 1.1.0"* ]]
+}
+
+@test "package-labelled: the labelled version installed fails the step" {
+    run_step STUB_LABEL_IGNORED=1
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"a 1.1.0 (labelled) was not refused"* ]]
+}
+
+@test "package-labelled: a refusal that changes the tree fails the step" {
+    run_step STUB_PKG_REFUSAL_CHANGES=1
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"case package-labelled, failed"* ]]
+    [[ "$output" == *"the refused install changed the working tree"* ]]
+}
+
+@test "package-labelled: the root at another version fails the step" {
+    run_step STUB_ROOT_VERSION=1.0.0
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"the root vendor is not at 1.1.0"* ]]
+}
+
+@test "package-override: one repository-URL override installs a and b at one commit" {
+    run_step
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"a: installing override suite-HEAD (suite-HEAD)"* ]]
+    [[ "$output" == *"b: installing override suite-HEAD (suite-HEAD)"* ]]
+    [[ "$output" == *"one repository-URL override installed a and b at suite-HEAD"* ]]
+}
+
+@test "package-override: a package the override does not reach fails the step" {
+    run_step STUB_OVERRIDE_SKIPS=b
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"expected in the output: b: installing override"* ]]
+}
+
+@test "package-bare: the bare address lists both packages and installs nothing" {
+    run_step
+    [ "$status" -eq 0 ]
+    [[ "$output" == *"it releases packages: a, b"* ]]
+    [[ "$output" == *"the bare address listed packages a and b, nothing installed"* ]]
+}
+
+@test "package-bare: a bare address that installs fails the step" {
+    run_step STUB_BARE_INSTALLS=1
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"the bare address of a packages-only repository installed"* ]]
+}
+
+@test "package-bare: a list without b fails the step" {
+    run_step STUB_BARE_ONE=1
+    [ "$status" -ne 0 ]
+    [[ "$output" == *"expected in the output: .vendored/install file://"* ]]
 }

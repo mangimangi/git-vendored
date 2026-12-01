@@ -117,6 +117,20 @@
 #              exit non-zero, update git-vendored to that commit and
 #              $VENDOR_NAME past $INSTALL_VERSION, and name
 #              $UNREADABLE_NAME with the hint on marking a private vendor.
+#   package, package-labelled, package-override, package-bare - package
+#              vendors (gv-38d8.5), each from a scratch vendor repository
+#              the case builds with `git init` inside its scratch and reads
+#              by its file:// URL (no network): packages a and b, each with
+#              <p>/install.sh (installing with the helpers' fetch_file) and
+#              tags <p>/v1.0.0, <p>/v1.1.0, and a root vendor beside them.
+#              package: add of a (`<url>:a`), update, remove, manifests and
+#              `.vendored/check` after each; package-labelled: a/v1.1.0
+#              labelled `defect` in release-labels.json is refused for a
+#              only (b and the root install 1.1.0); package-override:
+#              VENDORED_OVERRIDES keyed by the repository's URL installs a
+#              and b at one commit; package-bare: `<url>` of a repository
+#              with packages only fails listing `<url>:a` and `<url>:b`.
+#              Each is described at its function below.
 #
 # The cases run once with no token (GH_TOKEN, GITHUB_TOKEN, CICD_READ_TOKEN,
 # CICD_WRITE_TOKEN and VENDOR_PAT unset), then, when the job's declared
@@ -638,6 +652,204 @@ case_unreadable() {
     echo "real-install: all went past the unreadable $UNREADABLE_NAME: $VENDOR_NAME $have and git-vendored $sha installed, the run failed naming it"
 }
 
+# ── Package vendors (gv-38d8.5) ───────────────────────────────────────────
+#
+# The scratch vendor repository the package cases install from: built with
+# `git init` inside the scratch (under .git/, so out of `git status`) and
+# reached by its file:// URL. Packages a and b each have <p>/install.sh,
+# which installs <p>/tool.sh with the helper library's fetch_file (so a
+# relative path resolving under <p>/ is proved on the real path), and the
+# tag series <p>/vX.Y.Z; with "root", a root vendor (install.sh, tool.sh,
+# tags vX.Y.Z) too. Two commits: 1.0.0 and 1.1.0 of every series.
+
+# suite_installer: an install.sh as a vendor writes it, for the root or a
+# package alike (the helpers resolve tool.sh under <p>/ for a package).
+suite_installer() {
+    cat <<'SH'
+#!/bin/bash
+set -euo pipefail
+source "$VENDOR_LIB"
+fetch_file tool.sh "$VENDOR_INSTALL_DIR/tool.sh"
+printf '%s|%s\n' "$VENDOR_REF" "${VENDOR_PACKAGE-unset}" > "$VENDOR_INSTALL_DIR/env.txt"
+echo "$VENDOR_INSTALL_DIR/env.txt" >> "$VENDOR_MANIFEST"
+SH
+}
+
+# suite_git <args...>: git in the scratch vendor repository.
+suite_git() {
+    git -C "$SUITE" -c user.name=real-install \
+        -c user.email=real-install@invalid -c commit.gpgsign=false \
+        -c tag.gpgsign=false "$@"
+}
+
+# make_suite <root|noroot>: the scratch vendor repository at $SUITE, its
+# URL in $SUITE_URL.
+make_suite() {
+    local with_root="$1" version series where
+    SUITE="$PWD/.git/vendor-suite"
+    SUITE_URL="file://$SUITE"
+    git init -q -b main "$SUITE"
+    for version in 1.0.0 1.1.0; do
+        for series in a b root; do
+            if [ "$series" = root ]; then
+                [ "$with_root" = root ] || continue
+                where=""
+            else
+                where="$series/"
+            fi
+            mkdir -p "$SUITE/${where:-.}"
+            suite_installer > "$SUITE/${where}install.sh"
+            echo "echo $series $version" > "$SUITE/${where}tool.sh"
+        done
+        suite_git add -A
+        suite_git commit -q -m "$version"
+        suite_git tag "a/v$version"
+        suite_git tag "b/v$version"
+        if [ "$with_root" = root ]; then
+            suite_git tag "v$version"
+        fi
+    done
+}
+
+# check_package <vendor> <version>: the package vendor's manifests after an
+# install: its version, commit, files (each present), registry (repo and
+# package) and what its installer was given (VENDOR_REF, VENDOR_PACKAGE).
+check_package() {
+    local name="$1" want="$2" manifest=".vendored/manifests/$1" have file
+    have="$(cat "$manifest.version" 2>/dev/null || true)"
+    [ "$have" = "$want" ] || fail "$name is at '$have', expected $want"
+    have="$(cat "$manifest.commit" 2>/dev/null || true)"
+    [ "$have" = "$(suite_git rev-parse "$name/v$want^{commit}")" ] \
+        || fail "$name's commit is '$have', not that of $name/v$want"
+    [ -f "$manifest.files" ] || fail "$manifest.files is missing"
+    while IFS= read -r file; do
+        [ -z "$file" ] || [ -e "$file" ] || fail "$file (in $manifest.files) is missing"
+    done < "$manifest.files"
+    python3 - "$manifest.registry" "$SUITE_URL" "$name" <<'PY' || fail "$manifest.registry does not record repo and package"
+import json, sys
+reg = json.load(open(sys.argv[1]))
+sys.exit(0 if (reg.get("repo"), reg.get("package")) == (sys.argv[2], sys.argv[3]) else 1)
+PY
+    [ "$(cat ".vendored/pkg/$name/tool.sh")" = "echo $name $want" ] \
+        || fail "$name's tool.sh is not $name/tool.sh at $want"
+    [ "$(cat ".vendored/pkg/$name/env.txt")" = "$name/v$want|$name" ] \
+        || fail "$name's installer was not given VENDOR_REF=$name/v$want, VENDOR_PACKAGE=$name"
+    echo "real-install: package $name $want installed, manifests complete"
+}
+
+#   package  - add of package a at 1.0.0 (`<url>:a --version 1.0.0`),
+#              update to 1.1.0 by its vendor name, each committed with its
+#              manifests checked, `.vendored/check` clean on the update
+#              commit as on chore/install-a; then `.vendored/remove a` on
+#              chore/remove-a: every manifest of a gone, `.vendored/check`
+#              clean on that commit as on chore/remove-a.
+case_package() {
+    local base
+    bootstrap
+    make_suite root
+    python3 .vendored/install "$SUITE_URL:a" --version 1.0.0
+    check_package a 1.0.0
+    commit "install a 1.0.0"
+    base="$(git rev-parse HEAD)"
+    python3 .vendored/install a
+    check_package a 1.1.0
+    commit "update a 1.1.0"
+    CICD_SOURCE_BRANCH="chore/install-a" GITHUB_HEAD_REF="chore/install-a" \
+        python3 .vendored/check --base "$base"
+    base="$(git rev-parse HEAD)"
+    git checkout -q -b chore/remove-a
+    python3 .vendored/remove a --force
+    local kind
+    for kind in files version commit registry; do
+        [ ! -e ".vendored/manifests/a.$kind" ] || fail "a.$kind was not removed"
+    done
+    commit "remove a"
+    CICD_SOURCE_BRANCH="chore/remove-a" GITHUB_HEAD_REF="chore/remove-a" \
+        python3 .vendored/check --base "$base"
+    echo "real-install: package a added, updated and removed through git"
+}
+
+#   package-labelled - release-labels.json labels a/v1.1.0 `defect`:
+#              `<url>:a --version 1.1.0` is refused with nothing changed;
+#              latest of a is 1.0.0 (a/v1.1.0 passed over, named by its
+#              full tag), while b and the root vendor, at the same 1.1.0,
+#              install 1.1.0.
+case_package_labelled() {
+    local before log="$SCRATCH_LOG"
+    bootstrap
+    make_suite root
+    cat > "$SUITE/release-labels.json" <<'JSON'
+{"format": 1, "versions": {"a/v1.1.0": [{"name": "defect", "reason": "real-install label", "date": "2026-12-01", "commit": "0000000000000000000000000000000000000000", "fixed_in": "1.2.0"}]}}
+JSON
+    suite_git add -A
+    suite_git commit -q -m labels
+    before="$(git status --porcelain)"
+    if run_logged "$log" python3 .vendored/install "$SUITE_URL:a" --version 1.1.0; then
+        fail "a 1.1.0 (labelled) was not refused"
+    fi
+    expect_in "$log" "a a/v1.1.0 is ruled out by a label"
+    [ "$(git status --porcelain)" = "$before" ] \
+        || fail "the refused install changed the working tree"
+    run_logged "$log" python3 .vendored/install "$SUITE_URL:a" \
+        || fail "latest of a failed"
+    expect_in "$log" "a: passed over a/v1.1.0 (newer than a/v1.0.0)"
+    check_package a 1.0.0
+    python3 .vendored/install "$SUITE_URL:b"
+    check_package b 1.1.0
+    python3 .vendored/install "$SUITE_URL"
+    [ "$(cat .vendored/manifests/vendor-suite.version)" = 1.1.0 ] \
+        || fail "the root vendor is not at 1.1.0"
+    echo "real-install: a/v1.1.0 refused for a only; b and the root at 1.1.0"
+}
+
+#   package-override - a and b installed and committed, then an unreleased
+#              commit in the vendor repository: VENDORED_OVERRIDES keyed by
+#              the repository's file:// URL installs a and b (each by its
+#              vendor name) at that one commit, each printing its
+#              `installing override` line.
+case_package_override() {
+    local sha name log="$SCRATCH_LOG"
+    bootstrap
+    make_suite root
+    python3 .vendored/install "$SUITE_URL:a"
+    python3 .vendored/install "$SUITE_URL:b"
+    commit "install a and b"
+    echo "echo unreleased" > "$SUITE/a/tool.sh"
+    suite_git add -A
+    suite_git commit -q -m unreleased
+    sha="$(suite_git rev-parse HEAD)"
+    for name in a b; do
+        VENDORED_OVERRIDES="$SUITE_URL=$sha" run_logged "$log" \
+            python3 .vendored/install "$name" \
+            || fail "$name under the override failed"
+        expect_in "$log" "$name: installing override $sha ($sha)"
+        [ "$(cat ".vendored/manifests/$name.commit")" = "$sha" ] \
+            || fail "$name is not at the override's commit"
+    done
+    [ "$(cat .vendored/pkg/a/tool.sh)" = "echo unreleased" ] \
+        || fail "a was not installed from the override's commit"
+    echo "real-install: one repository-URL override installed a and b at $sha"
+}
+
+#   package-bare - a vendor repository with packages only (no root
+#              install.sh, no root tags): `.vendored/install <url>` fails,
+#              lists `<url>:a` and `<url>:b`, and changes nothing.
+case_package_bare() {
+    local before log="$SCRATCH_LOG"
+    bootstrap
+    make_suite noroot
+    before="$(git status --porcelain)"
+    if run_logged "$log" python3 .vendored/install "$SUITE_URL"; then
+        fail "the bare address of a packages-only repository installed"
+    fi
+    expect_in "$log" "it releases packages: a, b"
+    expect_in "$log" ".vendored/install $SUITE_URL:a"
+    expect_in "$log" ".vendored/install $SUITE_URL:b"
+    [ "$(git status --porcelain)" = "$before" ] \
+        || fail "the refused bare address changed the working tree"
+    echo "real-install: the bare address listed packages a and b, nothing installed"
+}
+
 # run_case <case> <label> [token]: one case in a fresh scratch repository.
 run_case() {
     local name="$1" label="$2" token="${3:-}" scratch status
@@ -654,7 +866,7 @@ run_case() {
         if [ -n "$token" ]; then
             export GH_TOKEN="$token"
         fi
-        "case_$name"
+        "case_${name//-/_}"
     )
     status=$?
     set -e
@@ -663,10 +875,11 @@ run_case() {
     echo "real-install: $label run, case $name, passed"
 }
 
-# run_once <label> [token]: the eight cases.
+# run_once <label> [token]: the eight cases, then the four package cases.
 run_once() {
     local name
-    for name in install labelled override legacy remove upgrade first unreadable; do
+    for name in install labelled override legacy remove upgrade first unreadable \
+            package package-labelled package-override package-bare; do
         run_case "$name" "$@"
     done
     echo "real-install: $1 run passed"
