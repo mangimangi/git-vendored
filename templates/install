@@ -1979,6 +1979,98 @@ def unstage_workflow_files():
     )
 
 
+# git-cicd, when the repository has it installed: the program and the
+# config it generates the workflows from (gv-5bd7).
+GIT_CICD_PROGRAM = ".vendored/pkg/git-cicd/git-cicd"
+GIT_CICD_CONFIG = ".vendored/configs/git-cicd.json"
+# For a test only: with a value, the workflows are not regenerated (the
+# real-install control case shows what that leaves).
+NO_REGENERATE_ENV = "GIT_VENDORED_NO_REGENERATE"
+
+
+def git_cicd_installed():
+    """True when git-cicd is installed: its program and its config exist."""
+    return (os.path.isfile(GIT_CICD_PROGRAM)
+            and os.path.isfile(GIT_CICD_CONFIG))
+
+
+def workflow_snapshot():
+    """{path: content} of the files directly under .github/workflows/."""
+    found = {}
+    if os.path.isdir(WORKFLOWS_DIR):
+        for name in os.listdir(WORKFLOWS_DIR):
+            path = WORKFLOWS_DIR + name
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    found[path] = f.read()
+    return found
+
+
+def regenerate_workflows():
+    """Run `git-cicd generate` when git-cicd is installed; None, or why not.
+
+    A vendor's install, update or removal may change a jobs file the
+    repository's git-cicd config includes, so the generated workflows are
+    written again from the config, from the repository's root, with the
+    git-cicd installed now. Says in one line which workflows changed, or
+    that none did. Without git-cicd nothing is run and nothing is said.
+    When generate fails, its output and the reason are printed on stderr
+    and the reason is returned (the caller still proposes the change and
+    exits non-zero).
+    """
+    if not git_cicd_installed():
+        return None
+    if os.environ.get(NO_REGENERATE_ENV):
+        print(f"git-cicd generate: not run ({NO_REGENERATE_ENV} is set, "
+              "for a test)")
+        return None
+    before = workflow_snapshot()
+    try:
+        result = subprocess.run([GIT_CICD_PROGRAM, "generate"],
+                                capture_output=True, text=True)
+        output = ((result.stdout or "") + (result.stderr or "")).strip()
+        code = result.returncode
+    except OSError as e:
+        output, code = str(e), None
+    if code != 0:
+        lines = [line for line in output.splitlines() if line.strip()]
+        why = lines[-1].strip() if lines else f"exit {code}"
+        if output:
+            print(output, file=sys.stderr)
+        print(f"::error::The workflows could not be regenerated: "
+              f"{GIT_CICD_PROGRAM} generate failed: {why}", file=sys.stderr)
+        return why
+    after = workflow_snapshot()
+    changed = sorted(path for path in set(before) | set(after)
+                     if before.get(path) != after.get(path))
+    if changed:
+        print("git-cicd generate: workflows changed: " + ", ".join(changed))
+    else:
+        print("git-cicd generate: no workflow changed")
+    return None
+
+
+def regeneration_note(why):
+    """Pull request body section: the workflows could not be regenerated."""
+    return "\n".join([
+        "",
+        "",
+        "### Workflows not regenerated",
+        "",
+        f"`{GIT_CICD_PROGRAM} generate` failed after this change, so the "
+        "workflows under `.github/workflows/` were not regenerated from "
+        f"`{GIT_CICD_CONFIG}` and git-cicd's check fails here until they "
+        "are:",
+        "",
+        "```",
+        why,
+        "```",
+        "",
+        f"Fix the cause, then run `{GIT_CICD_PROGRAM} generate` on this "
+        "branch and commit `.github/workflows/`.",
+    ])
+
+
 def _auth_header(token):
     """The HTTP header value git sends to authenticate with `token`."""
     basic = base64.b64encode(f"x-access-token:{token}".encode()).decode()
@@ -2123,10 +2215,12 @@ NO_CHECKS_NOTE = (
     f"this pull request; a `{WRITE_TOKEN_ENV}` secret changes that.")
 
 
-def create_pull_request(results, skipped=None):
+def create_pull_request(results, skipped=None, regen_failure=None):
     """Create a PR with vendor install changes.
 
     `skipped` names the vendors an `all` run could not install, for the body.
+    `regen_failure` is why `git-cicd generate` failed after the install, for
+    the body (regenerate_after_install).
 
     Never for a vendor installed at an override: that is refused before
     any branch is made or pushed.
@@ -2244,6 +2338,8 @@ def create_pull_request(results, skipped=None):
 
     if left_out:
         body += workflow_files_note(results, left_out)
+    if regen_failure:
+        body += regeneration_note(regen_failure)
     if not pat:
         body += NO_CHECKS_NOTE
 
@@ -2790,6 +2886,27 @@ def _run_vendors(args, vendors, registered_name, gv_registry):
     return []
 
 
+def regenerate_after_install(results, post_install_only=False):
+    """Regenerate git-cicd's workflows after the run's installs (gv-5bd7).
+
+    None, or why `git-cicd generate` failed (regenerate_workflows). Nothing
+    is run without git-cicd installed, or when no vendor changed. When
+    git-cicd is the last vendor this run changed, its own installer has just
+    generated them and nothing is run again; a --post-install-only re-exec
+    does not know the order of the installs, so it always runs generate.
+    """
+    if not git_cicd_installed():
+        return None
+    changed = [r["vendor"] for r in results if r.get("changed")]
+    if not changed:
+        return None
+    if changed[-1] == "git-cicd" and not post_install_only:
+        print("git-cicd generate: not run again (git-cicd's own installer "
+              "ran it, after every other vendor this run installed)")
+        return None
+    return regenerate_workflows()
+
+
 def run(args, parser):
     """main() once the arguments are parsed."""
     # A run reads each source's labels and override refs afresh.
@@ -2861,8 +2978,12 @@ def run(args, parser):
         if not results:
             print(f"::error::No manifest versions found for post-install")
             sys.exit(1)
+        regen_failure = regenerate_after_install(results,
+                                                 post_install_only=True)
         if args.pr:
-            create_pull_request(results)
+            create_pull_request(results, regen_failure=regen_failure)
+        if regen_failure:
+            sys.exit(1)
         return
 
     registered_name = None
@@ -2910,6 +3031,7 @@ def run(args, parser):
                 unreadable.append((name, e.reason))
         if results:
             output_results(results)
+        regen_failure = regenerate_after_install(results)
         if refused or unreadable:
             # The vendors that updated still get their pull request, which
             # names the ones skipped; the run then fails, naming each.
@@ -2918,7 +3040,7 @@ def run(args, parser):
             skipped += [f"{name}: could not be read ({reason})"
                         for name, reason in unreadable]
             if args.pr and results:
-                create_pull_request(results, skipped)
+                create_pull_request(results, skipped, regen_failure=regen_failure)
             for e in refused:
                 print(f"::error::{e.vendor_name} {e.version} was refused: a "
                       "label rules it out (see above); it was not installed")
@@ -2980,8 +3102,12 @@ def run(args, parser):
         print("To add a new vendor, use: .vendored/install <url|owner/repo>")
         sys.exit(1)
 
+    if args.target != "all":
+        regen_failure = regenerate_after_install(results)
     if args.pr:
-        create_pull_request(results)
+        create_pull_request(results, regen_failure=regen_failure)
+    if regen_failure:
+        sys.exit(1)
 
 
 # ── Handover to the target git-vendored ───────────────────────────────────

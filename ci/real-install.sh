@@ -107,6 +107,25 @@
 #              exit non-zero, update git-vendored to that commit and
 #              $VENDOR_NAME past $INSTALL_VERSION, and name
 #              $UNREADABLE_NAME with the hint on marking a private vendor.
+#   regenerate - an update regenerates git-cicd's workflows (gv-5bd7).
+#              git-vendored $REGEN_FROM (the newest release whose jobs.json
+#              differs from this commit's, which the case asserts) is
+#              bootstrapped and registered as in `upgrade`, the released
+#              git-cicd ($CICD_SPEC, latest) installed with a config that
+#              includes git-vendored's shipped jobs, the workflows generated
+#              and committed. `.vendored/install all` with
+#              GIT_DEPS_OVERRIDES setting git-vendored to the commit under
+#              test: the released installer hands over to it, and it runs
+#              `git-cicd generate` after the installs, saying that
+#              $REGEN_WORKFLOW changed. The update is committed: that
+#              workflow is in the commit, `git-cicd verify` passes and
+#              `.vendored/check` is clean on it as on
+#              chore/install-git-vendored.
+#   regenerate-control - the same update with the regeneration switched off
+#              (GIT_VENDORED_NO_REGENERATE=1, a test-only switch the
+#              installer honours): the installer says it did not run, and
+#              `git-cicd verify` fails ("do not match"): what the
+#              regenerate case passes is the regeneration's doing.
 #   package, package-labelled, package-override, package-bare - package
 #              vendors (gv-38d8.5), each from a scratch vendor repository
 #              the case builds with `git init` inside its scratch and reads
@@ -161,6 +180,13 @@ UNREADABLE_URL="https://github.com/mangimangi/git-vendored-real-install-no-such-
 # bare origin, the pull request call to a stub) and the URL the stub answers.
 FAKE_WRITE_TOKEN="real-install-fake-write-token"
 FAKE_PR_URL="https://real-install.invalid/o/r/pull/1"
+# regenerate: the newest git-vendored release whose shipped jobs.json differs
+# from this commit's (0.3.3 words the `vendor` input differently), the
+# released git-cicd, and the workflow generated from that jobs file.
+REGEN_FROM="0.3.3"
+CICD_SPEC="mangimangi/git-cicd"
+CICD=".vendored/pkg/git-cicd/git-cicd"
+REGEN_WORKFLOW=".github/workflows/git-cicd-manual-update-vendored.yml"
 
 CHECKOUT="$(pwd)"
 CANDIDATE="$(cat "$CHECKOUT/VERSION")"
@@ -575,6 +601,73 @@ case_unreadable() {
     echo "real-install: all went past the unreadable $UNREADABLE_NAME: $VENDOR_NAME $have and git-vendored $sha installed, the run failed naming it"
 }
 
+# regen_setup: git-vendored $REGEN_FROM registered, the released git-cicd
+# installed with a config including git-vendored's shipped jobs (as this
+# repository's own includes them), its workflows generated, all committed.
+regen_setup() {
+    bootstrap_release "$REGEN_FROM"
+    ! cmp -s .vendored/pkg/git-vendored/jobs.json "$CHECKOUT/templates/jobs.json" \
+        || fail "git-vendored $REGEN_FROM ships the jobs.json of the commit under test: nothing to regenerate"
+    python3 .vendored/install "$CICD_SPEC" || fail "install of the released git-cicd failed"
+    [ -x "$CICD" ] || fail "the git-cicd install left no $CICD"
+    cat > .vendored/configs/git-cicd.json <<'JSON'
+{
+  "jobs": {},
+  "needs_nothing": [],
+  "include": [{
+    "path": ".vendored/pkg/git-vendored/jobs.json",
+    "jobs": {
+      "update-vendored": {"secrets": ["CICD_WRITE_TOKEN"]},
+      "remove-vendored": {"secrets": ["CICD_WRITE_TOKEN"]}
+    }
+  }]
+}
+JSON
+    "$CICD" generate || fail "git-cicd generate failed on the scratch's config"
+    [ -f "$REGEN_WORKFLOW" ] || fail "git-cicd generate wrote no $REGEN_WORKFLOW"
+    "$CICD" verify || fail "git-cicd verify failed right after generate"
+    commit "install git-cicd, include git-vendored's jobs"
+}
+
+case_regenerate() {
+    local base sha log="$SCRATCH_LOG"
+    regen_setup
+    base="$(git rev-parse HEAD)"
+    sha="$(git -C "$CHECKOUT" rev-parse HEAD)"
+    GIT_DEPS_OVERRIDES="$GV_URL=$sha" run_logged "$log" python3 .vendored/install all \
+        || fail "all from git-vendored $REGEN_FROM to $sha failed"
+    expect_in "$log" "handing over to override $sha ($sha)"
+    expect_gv "$sha" "$sha" "$log"
+    grep -F "git-cicd generate: workflows changed:" "$log" | grep -qF -- "$REGEN_WORKFLOW" \
+        || fail "the update did not say that git-cicd generate changed $REGEN_WORKFLOW"
+    commit "update git-vendored to $sha"
+    git show --name-only --format= HEAD | grep -qxF -- "$REGEN_WORKFLOW" \
+        || fail "$REGEN_WORKFLOW is not in the update's commit"
+    run_logged "$log" "$CICD" verify \
+        || fail "git-cicd verify fails after the update"
+    CICD_SOURCE_BRANCH="chore/install-git-vendored" \
+        GITHUB_HEAD_REF="chore/install-git-vendored" \
+        run_logged "$log" python3 .vendored/check --base "$base" \
+        || fail "the vendor check fails on the update's commit"
+    echo "real-install: all from git-vendored $REGEN_FROM to $sha regenerated $REGEN_WORKFLOW in the update's commit; git-cicd verify and the vendor check pass"
+}
+
+case_regenerate_control() {
+    local sha log="$SCRATCH_LOG"
+    regen_setup
+    sha="$(git -C "$CHECKOUT" rev-parse HEAD)"
+    GIT_VENDORED_NO_REGENERATE=1 GIT_DEPS_OVERRIDES="$GV_URL=$sha" \
+        run_logged "$log" python3 .vendored/install all \
+        || fail "all from git-vendored $REGEN_FROM to $sha failed"
+    expect_in "$log" "git-cicd generate: not run (GIT_VENDORED_NO_REGENERATE is set, for a test)"
+    commit "update git-vendored to $sha, not regenerated"
+    if run_logged "$log" "$CICD" verify; then
+        fail "git-cicd verify passes without the regeneration: the regenerate case proves nothing"
+    fi
+    expect_in "$log" "do not match"
+    echo "real-install: without the regeneration, git-cicd verify fails after the same update (control)"
+}
+
 # ── Package vendors (gv-38d8.5) ───────────────────────────────────────────
 #
 # The scratch vendor repository the package cases install from: built with
@@ -798,10 +891,12 @@ run_case() {
     echo "real-install: $label run, case $name, passed"
 }
 
-# run_once <label> [token]: the seven cases, then the four package cases.
+# run_once <label> [token]: the seven cases, the two regenerate cases, then
+# the four package cases.
 run_once() {
     local name
     for name in install labelled override remove upgrade first unreadable \
+            regenerate regenerate-control \
             package package-labelled package-override package-bare; do
         run_case "$name" "$@"
     done

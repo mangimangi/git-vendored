@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.1] - 2026-12-10
+
+### Fixed
+- gv-5bd7: **An install, update or removal regenerates git-cicd's workflows when git-cicd is installed.** After the run's installs (or a removal), and before the commit `--pr` makes, `.vendored/install` and `.vendored/remove` run `.vendored/pkg/git-cicd/git-cicd generate` from the repository's root when `.vendored/pkg/git-cicd/git-cicd` and `.vendored/configs/git-cicd.json` exist, so a vendor's changed jobs file no longer leaves the pull request with stale `.github/workflows/git-cicd-*.yml` and a failing verdict (git-vendored 0.4.0's install pull requests did). One line says which workflows changed, or that none did; it is not run again when git-cicd's own installer was the last to run; without git-cicd nothing is run or said. A failing generate is printed with its reason on stderr, the pull request is still opened with a section saying why, and the run exits non-zero. An update from an older git-vendored ends regenerated too, since it hands over to this installer (proved by the new `real-install` cases `regenerate`, from 0.3.3, and `regenerate-control`).
+
 ## [0.4.0] - 2026-12-01
 
 ### Changed
