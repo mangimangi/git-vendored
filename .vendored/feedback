@@ -16,9 +16,9 @@ CONFIG_PATH = ".vendored/config.json"
 MANIFESTS_DIR = ".vendored/manifests"
 
 # Registry fields (same set as install script)
-REGISTRY_FIELDS = {"repo", "install_branch", "protected", "allowed",
-                   "private", "automerge", "dogfood", "dependency_mode",
-                   "support"}
+REGISTRY_FIELDS = {"repo", "package", "install_branch", "protected",
+                   "allowed", "private", "automerge", "dogfood",
+                   "dependency_mode", "support"}
 
 
 def _read_registry(vendor_name):
@@ -120,6 +120,8 @@ def print_vendor_feedback(vendor_name, vendor_config):
 
     print(f"  {vendor_name}")
     print(f"    repo:    {repo}")
+    if vendor_config.get("package"):
+        print(f"    package: {vendor_config['package']}")
     if version:
         print(f"    version: {version}")
     if info["issues"]:
