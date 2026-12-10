@@ -142,6 +142,98 @@ def unstage_workflow_files():
     )
 
 
+# git-cicd, when the repository has it installed: the program and the
+# config it generates the workflows from (gv-5bd7).
+GIT_CICD_PROGRAM = ".vendored/pkg/git-cicd/git-cicd"
+GIT_CICD_CONFIG = ".vendored/configs/git-cicd.json"
+# For a test only: with a value, the workflows are not regenerated (the
+# real-install control case shows what that leaves).
+NO_REGENERATE_ENV = "GIT_VENDORED_NO_REGENERATE"
+
+
+def git_cicd_installed():
+    """True when git-cicd is installed: its program and its config exist."""
+    return (os.path.isfile(GIT_CICD_PROGRAM)
+            and os.path.isfile(GIT_CICD_CONFIG))
+
+
+def workflow_snapshot():
+    """{path: content} of the files directly under .github/workflows/."""
+    found = {}
+    if os.path.isdir(WORKFLOWS_DIR):
+        for name in os.listdir(WORKFLOWS_DIR):
+            path = WORKFLOWS_DIR + name
+            if os.path.isfile(path):
+                with open(path, "rb") as f:
+                    found[path] = f.read()
+    return found
+
+
+def regenerate_workflows():
+    """Run `git-cicd generate` when git-cicd is installed; None, or why not.
+
+    A vendor's install, update or removal may change a jobs file the
+    repository's git-cicd config includes, so the generated workflows are
+    written again from the config, from the repository's root, with the
+    git-cicd installed now. Says in one line which workflows changed, or
+    that none did. Without git-cicd nothing is run and nothing is said.
+    When generate fails, its output and the reason are printed on stderr
+    and the reason is returned (the caller still proposes the change and
+    exits non-zero).
+    """
+    if not git_cicd_installed():
+        return None
+    if os.environ.get(NO_REGENERATE_ENV):
+        print(f"git-cicd generate: not run ({NO_REGENERATE_ENV} is set, "
+              "for a test)")
+        return None
+    before = workflow_snapshot()
+    try:
+        result = subprocess.run([GIT_CICD_PROGRAM, "generate"],
+                                capture_output=True, text=True)
+        output = ((result.stdout or "") + (result.stderr or "")).strip()
+        code = result.returncode
+    except OSError as e:
+        output, code = str(e), None
+    if code != 0:
+        lines = [line for line in output.splitlines() if line.strip()]
+        why = lines[-1].strip() if lines else f"exit {code}"
+        if output:
+            print(output, file=sys.stderr)
+        print(f"::error::The workflows could not be regenerated: "
+              f"{GIT_CICD_PROGRAM} generate failed: {why}", file=sys.stderr)
+        return why
+    after = workflow_snapshot()
+    changed = sorted(path for path in set(before) | set(after)
+                     if before.get(path) != after.get(path))
+    if changed:
+        print("git-cicd generate: workflows changed: " + ", ".join(changed))
+    else:
+        print("git-cicd generate: no workflow changed")
+    return None
+
+
+def regeneration_note(why):
+    """Pull request body section: the workflows could not be regenerated."""
+    return "\n".join([
+        "",
+        "",
+        "### Workflows not regenerated",
+        "",
+        f"`{GIT_CICD_PROGRAM} generate` failed after this change, so the "
+        "workflows under `.github/workflows/` were not regenerated from "
+        f"`{GIT_CICD_CONFIG}` and git-cicd's check fails here until they "
+        "are:",
+        "",
+        "```",
+        why,
+        "```",
+        "",
+        f"Fix the cause, then run `{GIT_CICD_PROGRAM} generate` on this "
+        "branch and commit `.github/workflows/`.",
+    ])
+
+
 def _auth_env(env, url, header=None):
     """Add an http extra header for `url` to `env` through GIT_CONFIG_*.
 
@@ -607,10 +699,11 @@ def _commit_or_fail(result, start, branch):
 
 
 def propose_removal(vendor, start, branch, token, version, commit, count,
-                    kept):
+                    kept, regen_failure=None):
     """Commit the removal on `branch`, push it, open its pull request.
 
-    The removal is already in the working tree. Returns the pull request's
+    The removal is already in the working tree. `regen_failure` is why
+    `git-cicd generate` failed after it, for the body. Returns the pull request's
     URL, with `start` checked out again; on a failure after the branch was
     made, `start` is checked out again as it was, and it exits non-zero.
     """
@@ -656,6 +749,8 @@ def propose_removal(vendor, start, branch, token, version, commit, count,
     body = removal_body(vendor, branch, version, commit, count, kept)
     if left_out:
         body += removal_workflow_note(vendor, left_out)
+    if regen_failure:
+        body += regeneration_note(regen_failure)
     pr_result = open_pull_request(title, body, branch, start, _gh_env(token))
     if pr_result.returncode != 0:
         output = (pr_result.stdout or "") + (pr_result.stderr or "")
@@ -752,14 +847,20 @@ def main():
     save_config(config, removed=[args.vendor])
 
     print(f"\nRemoved vendor: {args.vendor} ({removed} files deleted)")
+    # The config may include a jobs file the vendor shipped (gv-5bd7).
+    regen_failure = regenerate_workflows()
     if args.pr:
         url = propose_removal(args.vendor, start, branch, token, version,
-                              commit, removed, kept)
+                              commit, removed, kept, regen_failure)
         print(f"Created PR: {url}")
         print(f"The removal is committed on {branch} and proposed into "
               f"{start}; auto-merge was not requested: the repository's "
               f"owner merges it. Checked out {start} again.")
+        if regen_failure:
+            sys.exit(1)
         return
+    if regen_failure:
+        sys.exit(1)
     print(f"Commit this on a branch named {REMOVE_BRANCH_PREFIX}{args.vendor}: "
           f"the vendor check accepts the removal there.")
     print("The change goes in a pull request the repository's owner merges.")
