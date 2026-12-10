@@ -10,6 +10,14 @@ head's when it is new on the branch), and its .registry, .deps and
 .post-installed manifests are protected, so a branch cannot widen its own
 exemptions.
 
+Outside the vendor's install (and removal) branch, a change to its .registry
+is a violation only when a vendor-owned field differs from the base's
+(VENDOR_OWNED_FIELDS, read from the installer beside this script; a field in
+neither set counts as vendor-owned), or when the head's is not valid JSON or
+is deleted. Changing only the repository's own fields (REPO_OWNED_FIELDS:
+private, automerge, dependency_mode) is allowed. The message names the file
+and the fields.
+
 The vendor set is read from the base ref too. A vendor registered at the
 base and not at the head is a removal. It is accepted only on its removal
 branch, chore/remove-<vendor> (or chore/remove-<vendor>/...; a bare prefix
@@ -53,6 +61,8 @@ Exit codes:
 
 import argparse
 import fnmatch
+import importlib.machinery
+import importlib.util
 import json
 import os
 import subprocess
@@ -124,13 +134,100 @@ def _read_registry(vendor_name, ref=None):
     """Read vendor registry from .vendored/manifests/<vendor>.registry.
 
     Read from disk, or at ref when one is given. Returns parsed dict or
-    None if no .registry file exists.
+    None if no .registry file exists. A registry that is not a JSON object
+    reads as {}: the vendor stays registered with no exemptions of its own,
+    and the registry change itself is judged by registry_change.
     """
     registry_path = os.path.join(MANIFESTS_DIR_PATH, f"{vendor_name}.registry")
     text = _read_text(registry_path, ref)
     if text is None:
         return None
-    return json.loads(text)
+    try:
+        registry = json.loads(text)
+    except json.JSONDecodeError:
+        return {}
+    return registry if isinstance(registry, dict) else {}
+
+
+# ── Registry fields: which a branch may change ────────────────────────────
+#
+# A vendor's .registry holds the vendor's fields (its identity, files and
+# exemptions) beside the repository's own choices (private, automerge,
+# dependency_mode). The installer defines the two sets; the check reads that
+# one definition from the installer shipped beside it, never a copy.
+
+INSTALLER_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                              "install")
+
+_FIELD_SETS = None
+
+# A field missing from one side of a registry comparison
+_ABSENT = object()
+
+
+def registry_field_sets():
+    """(VENDOR_OWNED_FIELDS, REPO_OWNED_FIELDS) from the installer beside
+    this script. Exits 1, saying why, when it cannot be read."""
+    global _FIELD_SETS
+    if _FIELD_SETS is None:
+        try:
+            loader = importlib.machinery.SourceFileLoader(
+                "vendored_install_fields", INSTALLER_PATH)
+            spec = importlib.util.spec_from_file_location(
+                "vendored_install_fields", INSTALLER_PATH, loader=loader)
+            module = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(module)
+            _FIELD_SETS = (frozenset(module.VENDOR_OWNED_FIELDS),
+                           frozenset(module.REPO_OWNED_FIELDS))
+        except (OSError, SyntaxError, AttributeError) as e:
+            print(f"::error::cannot read the registry fields from the "
+                  f"installer {INSTALLER_PATH}: {e}")
+            sys.exit(1)
+    return _FIELD_SETS
+
+
+def registry_change(vendor_name, base_ref, head_ref):
+    """Why a change to the vendor's .registry is a violation, or None.
+
+    Compares the registry at base_ref with the one at head_ref ("HEAD", or
+    "" for the index). None when only repository-owned fields differ.
+    Otherwise a sentence naming the file and what changed: the vendor-owned
+    fields that differ (a field in neither set counts as vendor-owned, and
+    is said to be unknown), or that the head's is not valid JSON or is
+    deleted. A registry the base does not have is new on the branch and is
+    always a violation.
+    """
+    path = os.path.join(MANIFESTS_DIR_PATH, f"{vendor_name}.registry")
+    base_text = _read_text(path, base_ref)
+    head_text = _read_text(path, head_ref)
+    if base_text is None:
+        return f"{path} is new on this branch"
+    if head_text is None:
+        return f"{path} is deleted while {vendor_name} stays installed"
+    try:
+        head = json.loads(head_text)
+    except json.JSONDecodeError:
+        head = None
+    if not isinstance(head, dict):
+        return f"{path} is not a valid JSON object"
+    try:
+        base = json.loads(base_text)
+    except json.JSONDecodeError:
+        base = None
+    if not isinstance(base, dict):
+        return f"{path} is not a valid JSON object at the base"
+    vendor_owned, repo_owned = registry_field_sets()
+    changed = sorted(k for k in set(base) | set(head)
+                     if k not in repo_owned
+                     and base.get(k, _ABSENT) != head.get(k, _ABSENT))
+    if not changed:
+        return None
+    names = [k if k in vendor_owned
+             else f"{k} (unknown field, treated as vendor-owned)"
+             for k in changed]
+    return (f"{path} changes vendor-owned field{'s' if len(names) > 1 else ''}"
+            f": {', '.join(names)}")
+
 
 
 def _extract_vendor_registry(raw, vendor_name=None, ref=None):
@@ -421,7 +518,8 @@ def check_removed_vendor(vendor_name, vendor_config, changed_files, branch,
 
 
 def check_vendor(vendor_name, vendor_config, changed_files, branch,
-                 base_ref=None, base_config=None):
+                 base_ref=None, base_config=None, head_ref="HEAD",
+                 notes=None):
     """Check a single vendor's protection rules. Returns list of violations.
 
     With base_ref, what the vendor's manifest at base_ref protected is
@@ -433,6 +531,11 @@ def check_vendor(vendor_name, vendor_config, changed_files, branch,
     read from it rather than from the head's, so a branch cannot widen the
     exemptions it is checked against; a vendor new on the branch uses the
     head's.
+
+    With base_ref, a change to the vendor's .registry is a violation only
+    when registry_change says why (a vendor-owned field differs, or the
+    head's is invalid or deleted); that reason is appended to notes when a
+    list is given. A change to repository-owned fields alone is allowed.
     """
     rules = base_config if base_config is not None else vendor_config
     # Skip if branch matches this vendor's install_branch prefix
@@ -452,9 +555,16 @@ def check_vendor(vendor_name, vendor_config, changed_files, branch,
     allowed = rules.get("allowed", [])
     violations = []
 
+    registry_path = os.path.join(MANIFESTS_DIR, f"{vendor_name}.registry")
     for filepath in changed_files:
         if matches_any_pattern(filepath, protected):
             if not matches_any_pattern(filepath, allowed):
+                if filepath == registry_path and base_ref is not None:
+                    why = registry_change(vendor_name, base_ref, head_ref)
+                    if why is None:
+                        continue
+                    if notes is not None:
+                        notes.append(why)
                 violations.append(filepath)
 
     return violations
@@ -521,11 +631,13 @@ def main():
 
     branch = get_branch_name()
     all_violations = {}
+    registry_notes = []
 
     for vendor_name, vendor_config in vendors.items():
         violations = check_vendor(vendor_name, vendor_config, changed_files,
                                   branch, base_ref,
-                                  base_vendors.get(vendor_name))
+                                  base_vendors.get(vendor_name), head_ref,
+                                  registry_notes)
         if violations:
             all_violations[vendor_name] = violations
 
@@ -546,6 +658,13 @@ def main():
             for filepath in violations:
                 print(f"    - {filepath}")
         print()
+        for note in registry_notes:
+            print(note)
+        if registry_notes:
+            _, repo_owned = registry_field_sets()
+            print("Outside an install only the repository's own registry "
+                  f"fields ({', '.join(sorted(repo_owned))}) may change.")
+            print()
         print("These files are managed by their respective vendor install workflows.")
         print("To update them, use the install-vendored workflow instead.")
         for vendor_name in removal_violations:
