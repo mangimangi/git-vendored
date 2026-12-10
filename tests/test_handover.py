@@ -47,6 +47,7 @@ import json, os, sys
 with open(os.environ["HANDOVER_TEST_LOG"], "w") as f:
     json.dump({"argv": sys.argv[1:], "cwd": os.getcwd(),
                "handover": os.environ.get("GIT_VENDORED_HANDOVER"),
+               "old_overrides": os.environ.get("GIT_DEPS_OVERRIDES"),
                "script": os.path.abspath(__file__)}, f)
 sys.exit(int(os.environ.get("HANDOVER_TEST_EXIT", "0")))
 """
@@ -342,18 +343,42 @@ class TestPieces:
         cfg.write_text(json.dumps({"_vendor": {"private": True}}))
         assert inst._hv_registry() == {}
 
-    def test_token_order(self, monkeypatch):
-        assert inst._hv_token(False) == ""
-        monkeypatch.setenv("GITHUB_TOKEN", "gt")
+    # The one token order (README, "Tokens"): private CICD_READ_TOKEN,
+    # CICD_WRITE_TOKEN, VENDOR_PAT; public GITHUB_TOKEN, GH_TOKEN. The
+    # handover picks as the installer's get_auth_token does.
+    @pytest.mark.parametrize("env, private, public", [
+        ({}, None, ""),
+        ({"GH_TOKEN": "gh"}, None, "gh"),
+        ({"GITHUB_TOKEN": "gt", "GH_TOKEN": "gh"}, None, "gt"),
+        ({"GITHUB_TOKEN": "", "GH_TOKEN": "gh"}, None, "gh"),
+        ({"VENDOR_PAT": "vp", "GITHUB_TOKEN": "gt"}, "vp", "gt"),
+        ({"CICD_WRITE_TOKEN": "w", "VENDOR_PAT": "vp"}, "w", ""),
+        ({"CICD_READ_TOKEN": "r", "CICD_WRITE_TOKEN": "w",
+          "VENDOR_PAT": "vp", "GITHUB_TOKEN": "gt", "GH_TOKEN": "gh"},
+         "r", "gt"),
+    ])
+    def test_token_order(self, monkeypatch, env, private, public):
+        for name, value in env.items():
+            monkeypatch.setenv(name, value)
+        assert inst._hv_token(False) == public
+        assert inst.get_auth_token() == public
+        if private is not None:
+            assert inst._hv_token(True) == private
+            assert inst.get_auth_token(private=True) == private
+
+    def test_vendor_pat_used_is_said_once(self, monkeypatch, capsys):
         monkeypatch.setenv("VENDOR_PAT", "vp")
-        assert inst._hv_token(False) == "gt"
         assert inst._hv_token(True) == "vp"
-        monkeypatch.setenv("CICD_WRITE_TOKEN", "w")
-        assert inst._hv_token(True) == "w"
+        assert inst._hv_token(True) == "vp"
+        err = capsys.readouterr().err
+        assert [line for line in err.splitlines()
+                if "CICD_READ_TOKEN" in line] == [
+            "git-vendored: VENDOR_PAT is the old name of CICD_READ_TOKEN; it "
+            "is still read for this release: use CICD_READ_TOKEN instead"]
         monkeypatch.setenv("CICD_READ_TOKEN", "r")
         assert inst._hv_token(True) == "r"
-        monkeypatch.setenv("GH_TOKEN", "gh")
-        assert inst._hv_token(False) == "gh"
+        assert inst._hv_token(False) == ""
+        assert capsys.readouterr().err == ""
 
     def test_private_registry_reads_with_read_token(self, gv, adopter,
                                                     monkeypatch):
@@ -522,12 +547,17 @@ def fresh_run(monkeypatch):
     """A new run: no labels or override refs read yet."""
     inst._LABELS_READ.clear()
     inst._OVERRIDE_SHAS.clear()
-    monkeypatch.delenv("GIT_DEPS_OVERRIDES", raising=False)
+    monkeypatch.delenv(OV, raising=False)
+    monkeypatch.delenv(OLD_OV, raising=False)
 
 
-def label_gv(gv, labels):
+OV, OLD_OV = "VENDORED_OVERRIDES", "GIT_DEPS_OVERRIDES"
+LABELS, OLD_LABELS = "release-labels.json", "git-deps.labels.json"
+
+
+def label_gv(gv, labels, name=LABELS):
     """Commit git-vendored's labels file: {tag: [(name, reason, fixed_in)]}."""
-    gv.write("git-deps.labels.json", labels_file(**{
+    gv.write(name, labels_file(**{
         tag: [(n, r, f, "0" * 40) for n, r, f in entries]
         for tag, entries in labels.items()}))
     gv.commit("labels")
@@ -603,12 +633,12 @@ class TestLabels:
     def test_unreadable_labels_fail(self, gv, adopter, fresh_run,
                                     monkeypatch, capsys):
         monkeypatch.setenv("GH_TOKEN", SENTINEL)
-        gv.write("git-deps.labels.json", f'{{"format": 2, "x": "{SENTINEL}"}}')
+        gv.write(LABELS, f'{{"format": 2, "x": "{SENTINEL}"}}')
         gv.commit("format 2")
         assert run_handover(["all"]) == 1
         out = capsys.readouterr().out
         assert ("::error::git-vendored handover: cannot read the labels "
-                "(git-deps.labels.json) of") in out
+                "(release-labels.json) of") in out
         assert "has format 2" in out
         assert "The installed installer is not used in its place." in out
         assert log(adopter) is None
@@ -643,7 +673,7 @@ class TestOverride:
         ref = "next" if ref_kind == "branch" else sha
         # Labels do not matter under an override.
         label_gv(gv, {"v0.2.0": [("defect", "bad", None)]})
-        monkeypatch.setenv("GIT_DEPS_OVERRIDES", f"git-vendored={ref}")
+        monkeypatch.setenv(OV, f"git-vendored={ref}")
         made = spy_mkdtemp(monkeypatch)
         assert run_handover(["all"]) == 0
         rec = log(adopter)
@@ -657,13 +687,13 @@ class TestOverride:
     def test_by_url_with_git_prefix(self, gv, adopter, fresh_run,
                                     monkeypatch):
         self._next(gv)
-        monkeypatch.setenv("GIT_DEPS_OVERRIDES", f"git:{gv.url}=next")
+        monkeypatch.setenv(OV, f"git:{gv.url}=next")
         assert run_handover(["all"]) == 0
         assert log(adopter)["handover"] == "next"
 
     def test_tag_override_hands_over_as_its_version(self, gv, adopter,
                                                     fresh_run, monkeypatch):
-        monkeypatch.setenv("GIT_DEPS_OVERRIDES", "git-vendored=v0.2.0")
+        monkeypatch.setenv(OV, "git-vendored=v0.2.0")
         assert run_handover(["all"]) == 0
         assert log(adopter)["handover"] == "0.2.0"
 
@@ -674,7 +704,7 @@ class TestOverride:
             "next\n")
         (adopter / ".vendored/manifests/git-vendored.commit").write_text(
             sha + "\n")
-        monkeypatch.setenv("GIT_DEPS_OVERRIDES", "git-vendored=next")
+        monkeypatch.setenv(OV, "git-vendored=next")
         assert inst.handover(["all"]) is None
         # The branch moved: the recorded commit is not the ref's.
         (adopter / ".vendored/manifests/git-vendored.commit").write_text(
@@ -689,17 +719,17 @@ class TestOverride:
     ])
     def test_bad_override_fails(self, gv, adopter, fresh_run, monkeypatch,
                                 capsys, value, why):
-        monkeypatch.setenv("GIT_DEPS_OVERRIDES", value)
+        monkeypatch.setenv(OV, value)
         assert run_handover(["all"]) == 1
         out = capsys.readouterr().out
         assert ("::error::git-vendored handover: cannot use "
-                "GIT_DEPS_OVERRIDES for") in out
+                "VENDORED_OVERRIDES for") in out
         assert why in out
         assert log(adopter) is None
 
     def test_other_vendor_override_resolves_as_usual(self, gv, adopter,
                                                      fresh_run, monkeypatch):
-        monkeypatch.setenv("GIT_DEPS_OVERRIDES", "tool=next")
+        monkeypatch.setenv(OV, "tool=next")
         assert run_handover(["all"]) == 0
         assert log(adopter)["handover"] == "0.2.0"
 
@@ -707,7 +737,7 @@ class TestOverride:
                                                     fresh_run, monkeypatch,
                                                     capsys):
         sha = self._next(gv)
-        monkeypatch.setenv("GIT_DEPS_OVERRIDES", "git-vendored=next")
+        monkeypatch.setenv(OV, "git-vendored=next")
         monkeypatch.setattr(inst, "_hv_fetch_commit", lambda *a: (
             subprocess.CompletedProcess([], 128, "", "fatal: gone")))
         assert run_handover(["all"]) == 1
@@ -721,14 +751,125 @@ class TestOverride:
 
     def test_pr_refused_while_overrides_set(self, gv, adopter, fresh_run,
                                             monkeypatch, capsys):
-        monkeypatch.setenv("GIT_DEPS_OVERRIDES", "git-vendored=next")
+        monkeypatch.setenv(OV, "git-vendored=next")
         assert run_handover(["all", "--pr"]) == 1
         out = capsys.readouterr().out
-        assert "--pr is refused while GIT_DEPS_OVERRIDES is set" in out
+        assert "--pr is refused while VENDORED_OVERRIDES is set" in out
         assert log(adopter) is None
 
     def test_pr_not_refused_when_empty(self, gv, adopter, fresh_run,
                                        monkeypatch):
-        monkeypatch.setenv("GIT_DEPS_OVERRIDES", "")
+        monkeypatch.setenv(OV, "")
+        monkeypatch.setenv(OLD_OV, " ")
         assert run_handover(["all", "--pr"]) == 0
         assert log(adopter)["handover"] == "0.2.0"
+        assert log(adopter)["old_overrides"] == " "
+
+
+# ── the old names, read for one release ───────────────────────────────────
+
+def naming(err, new):
+    """The stderr lines that name `new`."""
+    return [line for line in err.splitlines() if new in line]
+
+
+def notice(old, new, where=""):
+    return (f"git-vendored: {old}{where} is the old name of {new}; it is "
+            f"still read for this release: use {new} instead")
+
+
+class TestOldOverrideName:
+    def test_only_new_is_passed_on_under_the_old_name_too(
+            self, gv, adopter, fresh_run, monkeypatch, capsys):
+        # A target released before the rename reads only the old name.
+        monkeypatch.setenv(OV, "tool=next")
+        assert run_handover(["all"]) == 0
+        assert log(adopter)["old_overrides"] == "tool=next"
+        assert naming(capsys.readouterr().err, OV) == []
+
+    def test_only_old_works_and_is_said_once(self, gv, adopter, fresh_run,
+                                              monkeypatch, capsys):
+        sha = TestOverride()._next(gv)
+        monkeypatch.setenv(OLD_OV, "git-vendored=next")
+        assert run_handover(["all"]) == 0
+        rec = log(adopter)
+        assert rec["handover"] == "next"
+        assert rec["old_overrides"] == "git-vendored=next"
+        out, err = capsys.readouterr()
+        assert f"handing over to override next ({sha})" in out
+        assert naming(err, OV) == [notice(OLD_OV, OV)]
+
+    def test_both_new_wins(self, gv, adopter, fresh_run, monkeypatch,
+                           capsys):
+        TestOverride()._next(gv)
+        monkeypatch.setenv(OV, "git-vendored=next")
+        monkeypatch.setenv(OLD_OV, "git-vendored=v0.2.0")
+        assert run_handover(["all"]) == 0
+        rec = log(adopter)
+        assert rec["handover"] == "next"
+        assert rec["old_overrides"] == "git-vendored=next"
+        assert naming(capsys.readouterr().err, OV) == []
+
+    def test_neither(self, gv, adopter, fresh_run, capsys):
+        assert run_handover(["all"]) == 0
+        assert log(adopter)["old_overrides"] is None
+        assert naming(capsys.readouterr().err, OV) == []
+
+    def test_bad_old_value_names_it(self, gv, adopter, fresh_run,
+                                    monkeypatch, capsys):
+        monkeypatch.setenv(OLD_OV, "git-vendored=gone")
+        assert run_handover(["all"]) == 1
+        assert ("::error::git-vendored handover: cannot use "
+                f"{OLD_OV} for") in capsys.readouterr().out
+
+    @pytest.mark.parametrize("names, shown", [
+        ((OLD_OV,), f"{OLD_OV} is set"),
+        ((OV, OLD_OV), f"{OV} and {OLD_OV} are set"),
+    ], ids=["old", "both"])
+    def test_pr_refused_naming_each_set(self, gv, adopter, fresh_run,
+                                        monkeypatch, capsys, names, shown):
+        for name in names:
+            monkeypatch.setenv(name, "git-vendored=next")
+        assert run_handover(["all", "--pr"]) == 1
+        out = capsys.readouterr().out
+        assert f"--pr is refused while {shown}: an override" in out
+        assert f"Unset {' and '.join(names)} to open a pull request." in out
+        assert log(adopter) is None
+
+
+class TestOldLabelsName:
+    def test_only_new(self, gv, adopter, fresh_run, capsys):
+        gv.commit("three")
+        gv.tag("v0.3.0")
+        label_gv(gv, {"v0.3.0": [("defect", "bad", None)]})
+        assert run_handover(["all"]) == 0
+        assert log(adopter)["handover"] == "0.2.0"
+        assert naming(capsys.readouterr().err, LABELS) == []
+
+    def test_only_old_works_and_is_said_once(self, gv, adopter, fresh_run,
+                                              capsys):
+        gv.commit("three")
+        gv.tag("v0.3.0")
+        label_gv(gv, {"v0.3.0": [("defect", "bad", None)]}, OLD_LABELS)
+        assert run_handover(["all"]) == 0
+        assert log(adopter)["handover"] == "0.2.0"
+        assert naming(capsys.readouterr().err, LABELS) == [
+            notice(OLD_LABELS, LABELS, f" (read from {gv.url})")]
+
+    def test_both_new_wins_and_old_not_read(self, gv, adopter, fresh_run,
+                                            capsys):
+        gv.commit("three")
+        gv.tag("v0.3.0")
+        gv.write(OLD_LABELS, "{not read")
+        label_gv(gv, {"v0.3.0": [("defect", "bad", None)]})
+        assert run_handover(["all"]) == 0
+        assert log(adopter)["handover"] == "0.2.0"
+        assert naming(capsys.readouterr().err, LABELS) == []
+
+    def test_unreadable_old_names_it(self, gv, adopter, fresh_run, capsys):
+        gv.write(OLD_LABELS, "{broken")
+        gv.commit("broken")
+        assert run_handover(["all"]) == 1
+        out = capsys.readouterr().out
+        assert ("cannot read the labels (git-deps.labels.json) of") in out
+        assert "git-deps.labels.json is not valid JSON" in out

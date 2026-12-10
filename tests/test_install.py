@@ -3860,6 +3860,76 @@ class TestRegistryRefresh:
         assert result.returncode == 0, result.stdout + result.stderr
 
 
+class TestInstallBranchFromBeforeTheUpdate:
+    """The pull request branch is named from the registry as it was before
+    the update, which is what .vendored/check reads at the base (gv-38d8.6)."""
+
+    MOVED = dict(NEW_CICD_VENDOR, install_branch="chore/update-git-cicd")
+
+    @staticmethod
+    def _git(tmp_repo, *args):
+        import subprocess
+        subprocess.run(["git", "-c", "user.name=t",
+                        "-c", "user.email=t@example.invalid",
+                        "-c", "commit.gpgsign=false", *args],
+                       check=True, capture_output=True, cwd=tmp_repo)
+
+    def _run_check(self, tmp_repo):
+        import subprocess
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("GITHUB_HEAD_REF", "GITHUB_BASE_REF",
+                            "CICD_SOURCE_BRANCH")}
+        return subprocess.run(
+            [sys.executable, str(ROOT / "templates" / "check"),
+             "--base", "main"],
+            capture_output=True, text=True, cwd=tmp_repo, env=env)
+
+    def _base(self, tmp_repo):
+        self._git(tmp_repo, "init", "-q", "-b", "main")
+        _setup_cicd_repo(tmp_repo, OLD_CICD_REGISTRY)
+        (tmp_repo / ".vendored/manifests/git-cicd.post-installed").write_text(
+            "0.0.2\n")
+        self._git(tmp_repo, "add", "-A")
+        self._git(tmp_repo, "commit", "-qm", "base")
+
+    @pytest.mark.parametrize("shipped", [NEW_CICD_VENDOR, MOVED],
+                             ids=["same-branch", "moved-branch"])
+    def test_update_rewriting_the_registry_is_clean_on_its_branch(
+            self, tmp_repo, shipped):
+        self._base(tmp_repo)
+        result = _upgrade(tmp_repo, dict(OLD_CICD_REGISTRY),
+                          vendor_block=shipped)
+        (tmp_repo / ".vendored/manifests/git-cicd.post-installed").write_text(
+            "0.0.4\n")
+        assert _registry(tmp_repo)["install_branch"] == \
+            shipped["install_branch"]
+        assert _registry(tmp_repo)["allowed"] == shipped["allowed"]
+        meta = inst.get_pr_metadata([result])
+        assert meta["branch"] == "chore/install-git-cicd-v0.0.4"
+        self._git(tmp_repo, "checkout", "-qb", meta["branch"])
+        self._git(tmp_repo, "add", "-A")
+        self._git(tmp_repo, "commit", "-qm", meta["title"])
+        check = self._run_check(tmp_repo)
+        assert check.returncode == 0, check.stdout + check.stderr
+
+    def test_github_output_names_the_branch_from_before(
+            self, tmp_repo, monkeypatch):
+        self._base(tmp_repo)
+        output = tmp_repo / "github-output"
+        monkeypatch.setenv("GITHUB_OUTPUT", str(output))
+        result = _upgrade(tmp_repo, dict(OLD_CICD_REGISTRY),
+                          vendor_block=self.MOVED)
+        inst.output_result(result)
+        assert "install_branch=chore/install-git-cicd\n" in output.read_text()
+
+    def test_new_vendor_uses_the_registry_on_disk(self):
+        vendors = {"x": {"install_branch": "chore/get-x"}}
+        assert inst.install_branch_for({"vendor": "x"}, vendors) == \
+            "chore/get-x"
+        assert inst.install_branch_for({"vendor": "y"}, vendors) == \
+            "chore/install-y"
+
+
 # ── Tests: workflow files in --pr mode (gv-05c2.3) ───────────────────────
 
 PAT = "ghp_secretTOKENvalue123"

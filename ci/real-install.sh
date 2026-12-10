@@ -18,8 +18,11 @@
 #      the step scripts update-vendored.sh and remove-vendored.sh
 #      (executable).
 #
-# No case installs git-deps for the candidate to use: labels and overrides
-# are the candidate's own. The cases:
+# No case installs git-deps or reads its repository: labels and overrides
+# are the candidate's own. The upgrade past an installed git-deps (from
+# git-vendored 0.2.3 with git-deps 0.2.0) was proved up to 0.4.0's
+# development and is no longer checked: the git-deps repository is gone.
+# The cases:
 #   install  - installs $VENDOR_SPEC at $INSTALL_VERSION through git
 #              (`.vendored/install <spec> --version ...`), then updates it to
 #              $UPDATE_VERSION through the update path (`.vendored/install
@@ -37,10 +40,11 @@
 #              label and `fixed in $FIXED_IN`, and leaves `git status
 #              --porcelain` unchanged. Then `.vendored/install git-vendored`
 #              (latest) installs the version this script computes from the
-#              tags and git-deps.labels.json read through git (the newest
+#              tags and labels read through git (release-labels.json,
+#              else git-deps.labels.json, as the installer reads them; the newest
 #              vX.Y.Z no `defect` or `eol` label rules out), never 0.0.32 or
 #              0.0.33 (the labelled history).
-#   override - with no git-deps anywhere, GIT_DEPS_OVERRIDES set to
+#   override - with no git-deps anywhere, VENDORED_OVERRIDES set to
 #              override git-vendored ($GV_URL, by its source URL) to the
 #              commit at the head of its main branch (read with `git
 #              ls-remote`). The candidate's installer, run from the checkout
@@ -48,6 +52,9 @@
 #              `git-vendored --pr` before changing anything, then installs
 #              git-vendored at that commit: the manifest's version and
 #              .commit are the sha, and the override line is printed.
+#              The new name is used here (this commit's code reads it); the
+#              cases below keep the old GIT_DEPS_OVERRIDES, which a released
+#              git-vendored's handover reads, so they prove it still works.
 #              That install writes main's .vendored/install, so the
 #              candidate re-execs it (--post-install-only): the line,
 #              printed before, must be flushed first or it is lost when
@@ -55,20 +62,6 @@
 #              git-vendored is the overridden vendor because its install.sh
 #              installs from VENDOR_CHECKOUT; git-semver's downloads files at
 #              tag v<version>, so it cannot install an unreleased commit.
-#   legacy   - a repository as 0.2.3 left it: git-vendored $LEGACY_RELEASE
-#              bootstrapped from its release and registered, git-deps
-#              $GIT_DEPS_VERSION installed from its release (0.2.3 honours
-#              an override only through git-deps) and $VENDOR_SPEC at
-#              $INSTALL_VERSION. `.vendored/install all` with
-#              GIT_DEPS_OVERRIDES setting git-vendored to the commit under
-#              test upgrades it to the candidate. Then the installed git-deps
-#              and one first on PATH are replaced by tripwires, and the
-#              candidate installs again (`.vendored/install $VENDOR_NAME
-#              --version $UPDATE_VERSION`, then `all` under the override):
-#              both succeed and the tripwire is never run. That second
-#              `all` finds git-vendored already at the override ("already
-#              at override <sha> (<sha>), skipping"), so only its manifests
-#              are checked: results= lists only the vendors a run changed.
 #   remove   - the candidate bootstrapped, $VENDOR_SPEC installed and
 #              committed, then on branch chore/remove-$VENDOR_NAME
 #              `.vendored/remove $VENDOR_NAME --force` (which names that
@@ -87,8 +80,9 @@
 #              commit (gv-27ec). The newest released git-vendored (the
 #              highest v<X.Y.Z> tag of $GV_URL) is bootstrapped with its own
 #              install.sh and registered (GIT_VENDORED_HANDOVER=<it>
-#              .vendored/install git-vendored --version <it>), git-deps is
-#              installed (it sorts before git-vendored), and
+#              .vendored/install git-vendored --version <it>), $VENDOR_SPEC
+#              is installed at $INSTALL_VERSION (it sorts before
+#              git-vendored and has an update), and
 #              `.vendored/install all` runs with GIT_DEPS_OVERRIDES setting
 #              git-vendored to the commit under test (the checkout's HEAD):
 #              the released installer hands over to it. git-vendored must
@@ -105,7 +99,7 @@
 #              exactly that known result and says so, so it cannot pass for
 #              another reason.
 #   unreadable - one unreadable vendor does not stop `all` (gv-b54a). The
-#              newest release, registered as in `upgrade`, with git-deps,
+#              newest release, registered as in `upgrade`, with
 #              $VENDOR_SPEC at $INSTALL_VERSION (a real vendor with an
 #              update) and $UNREADABLE_NAME, registered with a URL that
 #              cannot be read ($UNREADABLE_URL). `.vendored/install all`
@@ -113,6 +107,20 @@
 #              exit non-zero, update git-vendored to that commit and
 #              $VENDOR_NAME past $INSTALL_VERSION, and name
 #              $UNREADABLE_NAME with the hint on marking a private vendor.
+#   package, package-labelled, package-override, package-bare - package
+#              vendors (gv-38d8.5), each from a scratch vendor repository
+#              the case builds with `git init` inside its scratch and reads
+#              by its file:// URL (no network): packages a and b, each with
+#              <p>/install.sh (installing with the helpers' fetch_file) and
+#              tags <p>/v1.0.0, <p>/v1.1.0, and a root vendor beside them.
+#              package: add of a (`<url>:a`), update, remove, manifests and
+#              `.vendored/check` after each; package-labelled: a/v1.1.0
+#              labelled `defect` in release-labels.json is refused for a
+#              only (b and the root install 1.1.0); package-override:
+#              VENDORED_OVERRIDES keyed by the repository's URL installs a
+#              and b at one commit; package-bare: `<url>` of a repository
+#              with packages only fails listing `<url>:a` and `<url>:b`.
+#              Each is described at its function below.
 #
 # The cases run once with no token (GH_TOKEN, GITHUB_TOKEN, CICD_READ_TOKEN,
 # CICD_WRITE_TOKEN and VENDOR_PAT unset), then, when the job's declared
@@ -129,16 +137,12 @@ VENDOR_SPEC="mangimangi/git-semver"
 VENDOR_NAME="git-semver"
 INSTALL_VERSION="0.1.2"
 UPDATE_VERSION="0.2.0"
-GIT_DEPS_SPEC="mangimangi/git-deps"
-GIT_DEPS_VERSION="0.2.0"
 GIT_DEPS=".vendored/pkg/git-deps/git-deps"
 GV_URL="https://github.com/mangimangi/git-vendored.git"
 LABELLED_VERSION="0.0.33"
 FIXED_IN="0.0.34"
 # Never printed by the candidate: it reads labels itself.
 NOT_CONSULTED="labels were not consulted"
-# The release a repository with git-deps is upgraded from (legacy).
-LEGACY_RELEASE="0.2.3"
 FIRST_RELEASE="0.1.0"
 # The newest release without the gv-27ec fix: from a registered
 # $FIRST_RELEASE, `all` to it leaves git-vendored at $FIRST_RELEASE.
@@ -275,15 +279,16 @@ tag_commit() {
 }
 
 # expected_latest: the newest v<X.Y.Z> of git-vendored no `defect` or `eol`
-# label in its git-deps.labels.json (read from its default branch through
-# git) rules out, without the v.
+# label in its release-labels.json, else git-deps.labels.json (read from its
+# default branch through git), rules out, without the v.
 expected_latest() {
     local dir=".git/gv-labels"
     rm -rf "$dir"
     git init -q "$dir"
     git -C "$dir" fetch -q --depth 1 "$GV_URL" HEAD \
         || fail "cannot fetch the default branch of $GV_URL"
-    git -C "$dir" show FETCH_HEAD:git-deps.labels.json > "$dir.json" 2>/dev/null \
+    git -C "$dir" show FETCH_HEAD:release-labels.json > "$dir.json" 2>/dev/null \
+        || git -C "$dir" show FETCH_HEAD:git-deps.labels.json > "$dir.json" 2>/dev/null \
         || echo '{"format": 1, "versions": {}}' > "$dir.json"
     git ls-remote --tags --refs "$GV_URL" | python3 -c '
 import json, re, sys
@@ -299,22 +304,6 @@ for line in sys.stdin:
         found.append(tuple(map(int, m.groups())))
 print(".".join(map(str, max(found))) if found else "")
 ' "$dir.json"
-}
-
-# plant_tripwires: the installed git-deps and one first on PATH replaced by
-# a program that records it was run (in .git/git-deps-ran) and fails.
-plant_tripwires() {
-    local marker="$PWD/.git/git-deps-ran" bin="$PWD/.git/tripwire-bin" script
-    script="#!/bin/sh
-echo \"\$0 \$*\" >> '$marker'
-echo '::error::real-install: git-deps was run' >&2
-exit 97"
-    mkdir -p "$bin" "$(dirname "$GIT_DEPS")"
-    printf '%s\n' "$script" > "$GIT_DEPS"
-    printf '%s\n' "$script" > "$bin/git-deps"
-    chmod +x "$GIT_DEPS" "$bin/git-deps"
-    PATH="$bin:$PATH"
-    export PATH
 }
 
 # bootstrap_release <version>: git-vendored <version> as released, installed
@@ -358,9 +347,8 @@ print(found)
 
 # expect_gv <version> <commit> <log>: git-vendored's manifests, and the
 # version reported for it, after an update that changed it (results= lists
-# only changed vendors: upgrade, unreadable and legacy's first `all` start
-# from a release, so git-vendored changes; after a run that finds it
-# current, use expect_gv_unchanged). An empty <commit> is not checked (a
+# only changed vendors: upgrade and unreadable start from a release, so
+# git-vendored changes). An empty <commit> is not checked (a
 # release bootstrapped with install.sh records none).
 expect_gv() {
     local have
@@ -372,27 +360,6 @@ expect_gv() {
     fi
     have="$(reported_version "$3")"
     [ "$have" = "$1" ] || fail "git-vendored was reported at '$have', its manifest says $1"
-}
-
-# expect_gv_unchanged <version> <commit> <log>: after an update that found
-# git-vendored already there: its manifests, the installer's "already at"
-# line, and no new version reported for it (results= lists only the
-# vendors an update changed, so an unchanged git-vendored is not in it).
-expect_gv_unchanged() {
-    local have
-    have="$(cat "$GV_MANIFEST.version" 2>/dev/null || true)"
-    [ "$have" = "$1" ] || fail "git-vendored is at '$have', expected $1"
-    have="$(cat "$GV_MANIFEST.commit" 2>/dev/null || true)"
-    [ "$have" = "$2" ] || fail "git-vendored's commit is '$have', expected $2"
-    expect_in "$3" "git-vendored: already at override $1 ($2), skipping"
-    have="$(reported_version "$3")"
-    [ -z "$have" ] || fail "git-vendored was reported at '$have' by an update that found it current"
-}
-
-install_git_deps() {
-    python3 .vendored/install "$GIT_DEPS_SPEC" --version "$GIT_DEPS_VERSION"
-    [ -x "$GIT_DEPS" ] || fail "$GIT_DEPS is not installed"
-    commit "install git-deps $GIT_DEPS_VERSION"
 }
 
 case_install() {
@@ -444,49 +411,23 @@ case_override() {
     sha="$(git ls-remote "$GV_URL" refs/heads/main)"
     sha="${sha%%[[:space:]]*}"
     [ -n "$sha" ] || fail "cannot read the head of $GV_URL main"
-    export GIT_DEPS_OVERRIDES="$GV_URL=$sha"
+    export VENDORED_OVERRIDES="$GV_URL=$sha"
     before="$(git status --porcelain)"
     if run_logged "$log" python3 "$CHECKOUT/templates/install" git-vendored --pr; then
         fail "--pr under an override was not refused"
     fi
-    expect_in "$log" "--pr is refused while GIT_DEPS_OVERRIDES is set"
+    expect_in "$log" "--pr is refused while VENDORED_OVERRIDES is set"
     [ "$(git status --porcelain)" = "$before" ] \
         || fail "the refused --pr changed the working tree"
     run_logged "$log" python3 "$CHECKOUT/templates/install" git-vendored \
         || fail "install of git-vendored at the override failed"
-    unset GIT_DEPS_OVERRIDES
+    unset VENDORED_OVERRIDES
     expect_in "$log" "installing override $sha ($sha)"
     have="$(cat .vendored/manifests/git-vendored.version)"
     [ "$have" = "$sha" ] || fail "git-vendored's version is $have, expected the override $sha"
     have="$(cat .vendored/manifests/git-vendored.commit)"
     [ "$have" = "$sha" ] || fail "git-vendored's commit is $have, expected $sha"
     echo "real-install: git-vendored installed at override $sha"
-}
-
-case_legacy() {
-    local sha log="$SCRATCH_LOG"
-    bootstrap_release "$LEGACY_RELEASE"
-    install_git_deps
-    python3 .vendored/install "$VENDOR_SPEC" --version "$INSTALL_VERSION"
-    check_installed "$INSTALL_VERSION"
-    commit "install $VENDOR_NAME $INSTALL_VERSION"
-    sha="$(git -C "$CHECKOUT" rev-parse HEAD)"
-    GIT_DEPS_OVERRIDES="$GV_URL=$sha" run_logged "$log" python3 .vendored/install all \
-        || fail "all from git-vendored $LEGACY_RELEASE with git-deps to $sha failed"
-    expect_gv "$sha" "$sha" "$log"
-    cmp -s .vendored/install "$CHECKOUT/templates/install" \
-        || fail ".vendored/install is not the installer under test"
-    echo "real-install: git-vendored $LEGACY_RELEASE with git-deps $GIT_DEPS_VERSION upgraded to $sha"
-    plant_tripwires
-    run_logged "$log" python3 .vendored/install "$VENDOR_NAME" --version "$UPDATE_VERSION" \
-        || fail "the upgraded installer could not install $VENDOR_NAME $UPDATE_VERSION"
-    check_installed "$UPDATE_VERSION"
-    GIT_DEPS_OVERRIDES="$GV_URL=$sha" run_logged "$log" python3 .vendored/install all \
-        || fail "all under the override after the upgrade failed"
-    expect_gv_unchanged "$sha" "$sha" "$log"
-    [ ! -e .git/git-deps-ran ] \
-        || fail "the upgraded installer ran git-deps: $(cat .git/git-deps-ran)"
-    echo "real-install: the upgraded installer installed again and never ran git-deps"
 }
 
 case_remove() {
@@ -573,7 +514,9 @@ case_upgrade() {
     released="$(newest_release)"
     [ -n "$released" ] || fail "cannot read the releases of $GV_URL"
     bootstrap_release "$released"
-    install_git_deps
+    python3 .vendored/install "$VENDOR_SPEC" --version "$INSTALL_VERSION"
+    check_installed "$INSTALL_VERSION"
+    commit "install $VENDOR_NAME $INSTALL_VERSION"
     sha="$(git -C "$CHECKOUT" rev-parse HEAD)"
     GIT_DEPS_OVERRIDES="$GV_URL=$sha" run_logged "$log" python3 .vendored/install all \
         || fail "all from git-vendored $released to $sha failed"
@@ -610,7 +553,6 @@ case_unreadable() {
     released="$(newest_release)"
     [ -n "$released" ] || fail "cannot read the releases of $GV_URL"
     bootstrap_release "$released"
-    install_git_deps
     python3 .vendored/install "$VENDOR_SPEC" --version "$INSTALL_VERSION"
     check_installed "$INSTALL_VERSION"
     mkdir -p .vendored/configs .vendored/manifests
@@ -633,6 +575,204 @@ case_unreadable() {
     echo "real-install: all went past the unreadable $UNREADABLE_NAME: $VENDOR_NAME $have and git-vendored $sha installed, the run failed naming it"
 }
 
+# ── Package vendors (gv-38d8.5) ───────────────────────────────────────────
+#
+# The scratch vendor repository the package cases install from: built with
+# `git init` inside the scratch (under .git/, so out of `git status`) and
+# reached by its file:// URL. Packages a and b each have <p>/install.sh,
+# which installs <p>/tool.sh with the helper library's fetch_file (so a
+# relative path resolving under <p>/ is proved on the real path), and the
+# tag series <p>/vX.Y.Z; with "root", a root vendor (install.sh, tool.sh,
+# tags vX.Y.Z) too. Two commits: 1.0.0 and 1.1.0 of every series.
+
+# suite_installer: an install.sh as a vendor writes it, for the root or a
+# package alike (the helpers resolve tool.sh under <p>/ for a package).
+suite_installer() {
+    cat <<'SH'
+#!/bin/bash
+set -euo pipefail
+source "$VENDOR_LIB"
+fetch_file tool.sh "$VENDOR_INSTALL_DIR/tool.sh"
+printf '%s|%s\n' "$VENDOR_REF" "${VENDOR_PACKAGE-unset}" > "$VENDOR_INSTALL_DIR/env.txt"
+echo "$VENDOR_INSTALL_DIR/env.txt" >> "$VENDOR_MANIFEST"
+SH
+}
+
+# suite_git <args...>: git in the scratch vendor repository.
+suite_git() {
+    git -C "$SUITE" -c user.name=real-install \
+        -c user.email=real-install@invalid -c commit.gpgsign=false \
+        -c tag.gpgsign=false "$@"
+}
+
+# make_suite <root|noroot>: the scratch vendor repository at $SUITE, its
+# URL in $SUITE_URL.
+make_suite() {
+    local with_root="$1" version series where
+    SUITE="$PWD/.git/vendor-suite"
+    SUITE_URL="file://$SUITE"
+    git init -q -b main "$SUITE"
+    for version in 1.0.0 1.1.0; do
+        for series in a b root; do
+            if [ "$series" = root ]; then
+                [ "$with_root" = root ] || continue
+                where=""
+            else
+                where="$series/"
+            fi
+            mkdir -p "$SUITE/${where:-.}"
+            suite_installer > "$SUITE/${where}install.sh"
+            echo "echo $series $version" > "$SUITE/${where}tool.sh"
+        done
+        suite_git add -A
+        suite_git commit -q -m "$version"
+        suite_git tag "a/v$version"
+        suite_git tag "b/v$version"
+        if [ "$with_root" = root ]; then
+            suite_git tag "v$version"
+        fi
+    done
+}
+
+# check_package <vendor> <version>: the package vendor's manifests after an
+# install: its version, commit, files (each present), registry (repo and
+# package) and what its installer was given (VENDOR_REF, VENDOR_PACKAGE).
+check_package() {
+    local name="$1" want="$2" manifest=".vendored/manifests/$1" have file
+    have="$(cat "$manifest.version" 2>/dev/null || true)"
+    [ "$have" = "$want" ] || fail "$name is at '$have', expected $want"
+    have="$(cat "$manifest.commit" 2>/dev/null || true)"
+    [ "$have" = "$(suite_git rev-parse "$name/v$want^{commit}")" ] \
+        || fail "$name's commit is '$have', not that of $name/v$want"
+    [ -f "$manifest.files" ] || fail "$manifest.files is missing"
+    while IFS= read -r file; do
+        [ -z "$file" ] || [ -e "$file" ] || fail "$file (in $manifest.files) is missing"
+    done < "$manifest.files"
+    python3 - "$manifest.registry" "$SUITE_URL" "$name" <<'PY' || fail "$manifest.registry does not record repo and package"
+import json, sys
+reg = json.load(open(sys.argv[1]))
+sys.exit(0 if (reg.get("repo"), reg.get("package")) == (sys.argv[2], sys.argv[3]) else 1)
+PY
+    [ "$(cat ".vendored/pkg/$name/tool.sh")" = "echo $name $want" ] \
+        || fail "$name's tool.sh is not $name/tool.sh at $want"
+    [ "$(cat ".vendored/pkg/$name/env.txt")" = "$name/v$want|$name" ] \
+        || fail "$name's installer was not given VENDOR_REF=$name/v$want, VENDOR_PACKAGE=$name"
+    echo "real-install: package $name $want installed, manifests complete"
+}
+
+#   package  - add of package a at 1.0.0 (`<url>:a --version 1.0.0`),
+#              update to 1.1.0 by its vendor name, each committed with its
+#              manifests checked, `.vendored/check` clean on the update
+#              commit as on chore/install-a; then `.vendored/remove a` on
+#              chore/remove-a: every manifest of a gone, `.vendored/check`
+#              clean on that commit as on chore/remove-a.
+case_package() {
+    local base
+    bootstrap
+    make_suite root
+    python3 .vendored/install "$SUITE_URL:a" --version 1.0.0
+    check_package a 1.0.0
+    commit "install a 1.0.0"
+    base="$(git rev-parse HEAD)"
+    python3 .vendored/install a
+    check_package a 1.1.0
+    commit "update a 1.1.0"
+    CICD_SOURCE_BRANCH="chore/install-a" GITHUB_HEAD_REF="chore/install-a" \
+        python3 .vendored/check --base "$base"
+    base="$(git rev-parse HEAD)"
+    git checkout -q -b chore/remove-a
+    python3 .vendored/remove a --force
+    local kind
+    for kind in files version commit registry; do
+        [ ! -e ".vendored/manifests/a.$kind" ] || fail "a.$kind was not removed"
+    done
+    commit "remove a"
+    CICD_SOURCE_BRANCH="chore/remove-a" GITHUB_HEAD_REF="chore/remove-a" \
+        python3 .vendored/check --base "$base"
+    echo "real-install: package a added, updated and removed through git"
+}
+
+#   package-labelled - release-labels.json labels a/v1.1.0 `defect`:
+#              `<url>:a --version 1.1.0` is refused with nothing changed;
+#              latest of a is 1.0.0 (a/v1.1.0 passed over, named by its
+#              full tag), while b and the root vendor, at the same 1.1.0,
+#              install 1.1.0.
+case_package_labelled() {
+    local before log="$SCRATCH_LOG"
+    bootstrap
+    make_suite root
+    cat > "$SUITE/release-labels.json" <<'JSON'
+{"format": 1, "versions": {"a/v1.1.0": [{"name": "defect", "reason": "real-install label", "date": "2026-12-01", "commit": "0000000000000000000000000000000000000000", "fixed_in": "1.2.0"}]}}
+JSON
+    suite_git add -A
+    suite_git commit -q -m labels
+    before="$(git status --porcelain)"
+    if run_logged "$log" python3 .vendored/install "$SUITE_URL:a" --version 1.1.0; then
+        fail "a 1.1.0 (labelled) was not refused"
+    fi
+    expect_in "$log" "a a/v1.1.0 is ruled out by a label"
+    [ "$(git status --porcelain)" = "$before" ] \
+        || fail "the refused install changed the working tree"
+    run_logged "$log" python3 .vendored/install "$SUITE_URL:a" \
+        || fail "latest of a failed"
+    expect_in "$log" "a: passed over a/v1.1.0 (newer than a/v1.0.0)"
+    check_package a 1.0.0
+    python3 .vendored/install "$SUITE_URL:b"
+    check_package b 1.1.0
+    python3 .vendored/install "$SUITE_URL"
+    [ "$(cat .vendored/manifests/vendor-suite.version)" = 1.1.0 ] \
+        || fail "the root vendor is not at 1.1.0"
+    echo "real-install: a/v1.1.0 refused for a only; b and the root at 1.1.0"
+}
+
+#   package-override - a and b installed and committed, then an unreleased
+#              commit in the vendor repository: VENDORED_OVERRIDES keyed by
+#              the repository's file:// URL installs a and b (each by its
+#              vendor name) at that one commit, each printing its
+#              `installing override` line.
+case_package_override() {
+    local sha name log="$SCRATCH_LOG"
+    bootstrap
+    make_suite root
+    python3 .vendored/install "$SUITE_URL:a"
+    python3 .vendored/install "$SUITE_URL:b"
+    commit "install a and b"
+    echo "echo unreleased" > "$SUITE/a/tool.sh"
+    suite_git add -A
+    suite_git commit -q -m unreleased
+    sha="$(suite_git rev-parse HEAD)"
+    for name in a b; do
+        VENDORED_OVERRIDES="$SUITE_URL=$sha" run_logged "$log" \
+            python3 .vendored/install "$name" \
+            || fail "$name under the override failed"
+        expect_in "$log" "$name: installing override $sha ($sha)"
+        [ "$(cat ".vendored/manifests/$name.commit")" = "$sha" ] \
+            || fail "$name is not at the override's commit"
+    done
+    [ "$(cat .vendored/pkg/a/tool.sh)" = "echo unreleased" ] \
+        || fail "a was not installed from the override's commit"
+    echo "real-install: one repository-URL override installed a and b at $sha"
+}
+
+#   package-bare - a vendor repository with packages only (no root
+#              install.sh, no root tags): `.vendored/install <url>` fails,
+#              lists `<url>:a` and `<url>:b`, and changes nothing.
+case_package_bare() {
+    local before log="$SCRATCH_LOG"
+    bootstrap
+    make_suite noroot
+    before="$(git status --porcelain)"
+    if run_logged "$log" python3 .vendored/install "$SUITE_URL"; then
+        fail "the bare address of a packages-only repository installed"
+    fi
+    expect_in "$log" "it releases packages: a, b"
+    expect_in "$log" ".vendored/install $SUITE_URL:a"
+    expect_in "$log" ".vendored/install $SUITE_URL:b"
+    [ "$(git status --porcelain)" = "$before" ] \
+        || fail "the refused bare address changed the working tree"
+    echo "real-install: the bare address listed packages a and b, nothing installed"
+}
+
 # run_case <case> <label> [token]: one case in a fresh scratch repository.
 run_case() {
     local name="$1" label="$2" token="${3:-}" scratch status
@@ -649,7 +789,7 @@ run_case() {
         if [ -n "$token" ]; then
             export GH_TOKEN="$token"
         fi
-        "case_$name"
+        "case_${name//-/_}"
     )
     status=$?
     set -e
@@ -658,10 +798,11 @@ run_case() {
     echo "real-install: $label run, case $name, passed"
 }
 
-# run_once <label> [token]: the eight cases.
+# run_once <label> [token]: the seven cases, then the four package cases.
 run_once() {
     local name
-    for name in install labelled override legacy remove upgrade first unreadable; do
+    for name in install labelled override remove upgrade first unreadable \
+            package package-labelled package-override package-bare; do
         run_case "$name" "$@"
     done
     echo "real-install: $1 run passed"

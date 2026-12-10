@@ -617,6 +617,26 @@ class TestCheckoutMode:
         assert "nope not found in the vendor checkout" in result.stderr
         assert "called" not in result.stderr
 
+    def test_package_reads_under_its_directory(self, tmp_repo, checkout_mode):
+        """VENDOR_PACKAGE set: relative repo paths resolve under <name>/
+        (gv-38d8.3), so a package's install.sh is written as a root one."""
+        repo_dir, deny_bin = checkout_mode
+        (repo_dir / "pkg" / "lib").mkdir(parents=True)
+        (repo_dir / "pkg" / "script.sh").write_text("# package script\n")
+        (repo_dir / "pkg" / "lib" / "p.py").write_text("# p\n")
+        manifest = tmp_repo / "manifest.txt"
+        result = run_helper_script(
+            tmp_repo, deny_bin,
+            'fetch_file "script.sh" "out/script.sh"; fetch_dir "lib" "out/lib"',
+            {"VENDOR_CHECKOUT": str(repo_dir), "VENDOR_PACKAGE": "pkg",
+             "VENDOR_MANIFEST": str(manifest)},
+        )
+        assert result.returncode == 0, result.stderr
+        assert (tmp_repo / "out" / "script.sh").read_text() == \
+            "# package script\n"
+        assert manifest.read_text().split() == ["out/script.sh",
+                                                "out/lib/p.py"]
+
     def test_empty_checkout_falls_back_to_download(self, tmp_repo, mock_server):
         repo_dir, mock_bin = mock_server
         result = run_helper_script(

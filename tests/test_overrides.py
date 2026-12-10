@@ -1,4 +1,4 @@
-"""git-vendored reads GIT_DEPS_OVERRIDES itself and installs at a ref.
+"""git-vendored reads VENDORED_OVERRIDES itself and installs at a ref.
 
 The value is a list of `<name-or-source>=<ref>` pairs, or the path of a
 JSON file holding an object of strings. A 40-hex ref is a commit; any other
@@ -18,7 +18,8 @@ import pytest
 
 ROOT = Path(__file__).parent.parent
 INSTALL = ROOT / "templates" / "install"
-ENV = "GIT_DEPS_OVERRIDES"
+ENV = "VENDORED_OVERRIDES"
+OLD_ENV = "GIT_DEPS_OVERRIDES"
 
 
 def _import_install():
@@ -519,6 +520,98 @@ class TestPr:
         assert exc.value.code == 1
         assert ("::error::No pull request: tool installed at a "
                 f"{ENV} override") in capsys.readouterr().out
+
+
+# ── the old name GIT_DEPS_OVERRIDES, read for one release ─────────────────
+
+NOTICE = (f"git-vendored: {OLD_ENV} is the old name of {ENV}; it is still "
+          f"read for this release: use {ENV} instead")
+
+
+def naming_new(err):
+    """The stderr lines that name the new variable."""
+    return [line for line in err.splitlines() if ENV in line]
+
+
+class TestOldName:
+    def test_only_new(self, vendor_repo, adopter, monkeypatch, capsys):
+        repo, sha = make_tool(vendor_repo)
+        monkeypatch.setenv(ENV, "tool=next")
+        _main(monkeypatch, repo.url)
+        assert manifest(adopter, kind="commit") == sha
+        assert naming_new(capsys.readouterr().err) == []
+
+    def test_only_old_works_and_is_said_once(self, vendor_repo, adopter,
+                                              monkeypatch, capsys):
+        repo, sha = make_tool(vendor_repo)
+        monkeypatch.setenv(OLD_ENV, "tool=next,nothing=next")
+        _main(monkeypatch, repo.url)
+        assert manifest(adopter) == "next"
+        assert manifest(adopter, kind="commit") == sha
+        out, err = capsys.readouterr()
+        assert naming_new(err) == [NOTICE]
+        assert (f"{OLD_ENV}: nothing names no vendor of this run; it is not "
+                "used") in out
+
+    def test_both_new_wins(self, vendor_repo, adopter, monkeypatch, capsys):
+        repo, sha = make_tool(vendor_repo)
+        monkeypatch.setenv(ENV, "tool=next")
+        monkeypatch.setenv(OLD_ENV, "tool=v1.0.0")
+        _main(monkeypatch, repo.url)
+        assert manifest(adopter) == "next"
+        assert manifest(adopter, kind="commit") == sha
+        assert naming_new(capsys.readouterr().err) == []
+
+    def test_empty_new_reads_old(self, monkeypatch, capsys):
+        monkeypatch.setenv(ENV, " ")
+        monkeypatch.setenv(OLD_ENV, "tool=next")
+        assert inst.overrides_value() == (OLD_ENV, "tool=next")
+        assert naming_new(capsys.readouterr().err) == [NOTICE]
+
+    def test_neither(self, vendor_repo, adopter, monkeypatch, capsys):
+        repo, _ = make_tool(vendor_repo)
+        _main(monkeypatch, repo.url)
+        assert manifest(adopter) == "1.0.0"
+        assert inst.overrides_value() == (ENV, "")
+        assert not inst.overrides_set()
+        assert naming_new(capsys.readouterr().err) == []
+
+    def test_malformed_old_value_names_it(self, vendor_repo, adopter,
+                                          monkeypatch, capsys):
+        repo, _ = make_tool(vendor_repo)
+        monkeypatch.setenv(OLD_ENV, "tool=")
+        with pytest.raises(SystemExit):
+            _main(monkeypatch, repo.url)
+        out, err = capsys.readouterr()
+        assert f"::error::{OLD_ENV}: 'tool=' is not a" in out
+        assert naming_new(err) == [NOTICE]
+
+    def test_two_keys_old_name_named(self, monkeypatch):
+        monkeypatch.setenv(OLD_ENV, "tool=a")
+        assert inst.override_ref({"tool": "a", "file:///t": "b"}, "tool",
+                                 "file:///t") == (
+            None, f"{OLD_ENV}: tool, file:///t name tool with different refs")
+
+    @pytest.mark.parametrize("names, shown", [
+        ((OLD_ENV,), f"{OLD_ENV} is set"),
+        ((ENV, OLD_ENV), f"{ENV} and {OLD_ENV} are set"),
+    ], ids=["old", "both"])
+    def test_pr_refused_naming_each_set(self, vendor_repo, adopter, remote,
+                                        gh_log, monkeypatch, capsys, names,
+                                        shown):
+        repo, _ = make_tool(vendor_repo)
+        for name in names:
+            monkeypatch.setenv(name, f"{repo.url}=next")
+        before_refs, before_tree = remote(), porcelain(adopter)
+        with pytest.raises(SystemExit) as exc:
+            _main(monkeypatch, repo.url, "--pr")
+        assert exc.value.code == 1
+        out, err = capsys.readouterr()
+        assert f"::error::--pr is refused while {shown}: an override" in out
+        assert f"Unset {' and '.join(names)} to open a pull request." in out
+        assert naming_new(err) == ([NOTICE] if len(names) == 1 else [])
+        assert remote() == before_refs and porcelain(adopter) == before_tree
+        assert not gh_log.exists()
 
 
 # ── the override line survives the self-bootstrap re-exec ─────────────────

@@ -2,7 +2,8 @@
 # templates/update-vendored.sh, as installed at
 # .vendored/pkg/git-vendored/update-vendored.sh: hands the update-vendored
 # job's CICD_INPUT_ values to the repository's .vendored/install (a stand-in)
-# as argv elements, with GH_TOKEN from CICD_WRITE_TOKEN, else VENDOR_PAT.
+# as argv elements, with GH_TOKEN from CICD_WRITE_TOKEN, else VENDOR_PAT (its
+# old name, said once on stderr and passed on as CICD_WRITE_TOKEN).
 
 load shipped-helpers
 
@@ -78,11 +79,34 @@ setup() { shipped_setup update-vendored.sh .vendored/install; }
     [[ "$output" != *secret-pat-value* ]]
 }
 
-@test "VENDOR_PAT alone becomes GH_TOKEN and is not printed" {
+@test "VENDOR_PAT alone becomes GH_TOKEN and CICD_WRITE_TOKEN, is not printed, and is said once" {
     run_shipped VENDOR_PAT=secret-pat-value GITHUB_TOKEN=workflow-token
     [ "$status" -eq 0 ]
-    logged "gh_token=secret-pat-value github_token=workflow-token cicd_write_token=<unset>"
+    logged "gh_token=secret-pat-value github_token=workflow-token cicd_write_token=secret-pat-value"
     [[ "$output" != *secret-pat-value* ]]
+    [ "$(grep -c CICD_WRITE_TOKEN <<<"$output")" -eq 1 ]
+    [[ "$output" == *"update-vendored: VENDOR_PAT is the old name of CICD_WRITE_TOKEN; it is still read for this release: use CICD_WRITE_TOKEN instead"* ]]
+}
+
+@test "CICD_WRITE_TOKEN alone: nothing is said about the old name" {
+    run_shipped CICD_WRITE_TOKEN=secret-write-value
+    [ "$status" -eq 0 ]
+    logged "gh_token=secret-write-value github_token=<unset> cicd_write_token=secret-write-value"
+    [[ "$output" != *VENDOR_PAT* ]]
+}
+
+@test "both write token names: the new one wins and nothing is said" {
+    run_shipped CICD_WRITE_TOKEN=secret-write-value VENDOR_PAT=secret-pat-value
+    [ "$status" -eq 0 ]
+    logged "gh_token=secret-write-value github_token=<unset> cicd_write_token=secret-write-value"
+    [[ "$output" != *VENDOR_PAT* ]]
+}
+
+@test "neither write token name: nothing is said" {
+    run_shipped GITHUB_TOKEN=workflow-token
+    [ "$status" -eq 0 ]
+    logged "gh_token=<unset> github_token=workflow-token cicd_write_token=<unset>"
+    [ -z "$output" ]
 }
 
 @test "a failing command prints no token either" {
