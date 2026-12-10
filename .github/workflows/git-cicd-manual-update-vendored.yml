@@ -160,7 +160,7 @@ on:
   workflow_dispatch:
     inputs:
       vendor:
-        description: "Vendor to update, or all"
+        description: "Vendor to update (a vendor name, or owner/repo or owner/repo:package for a new one), or all"
         required: false
         default: "all"
         type: string
