@@ -528,7 +528,9 @@ SHARED = ("WRITE_TOKEN_ENV", "LEGACY_TOKEN_ENV", "OVERRIDES_ENV",
           "WORKFLOWS_DIR", "write_token", "overrides_set",
           "staged_workflow_files", "unstage_workflow_files", "_auth_env",
           "_auth_header", "_scrub", "_push_url", "push_branch", "_gh_env",
-          "open_pull_request")
+          "open_pull_request", "GIT_CICD_PROGRAM", "GIT_CICD_CONFIG",
+          "NO_REGENERATE_ENV", "git_cicd_installed", "workflow_snapshot",
+          "regenerate_workflows", "regeneration_note")
 
 
 def _definitions(path):

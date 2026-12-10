@@ -4,8 +4,9 @@
 # reaches the network, nothing is installed). Checks the commands and pins,
 # the anonymous and token runs, the copied extraheader, cleanup of the
 # scratch, failures, that a sentinel token never reaches the output, and the
-# seven cases (install, labelled, override, remove (with --pr), upgrade,
-# first, unreadable) and the four package cases (package,
+# eight cases (install, labelled, override, remove (with --pr), registry,
+# upgrade, first, unreadable), the two regenerate cases (regenerate,
+# regenerate-control) and the four package cases (package,
 # package-labelled, package-override, package-bare) with their failures.
 
 load ci-helpers
@@ -65,6 +66,8 @@ case "$*" in
     "--git-dir "*" rev-parse refs/heads/chore/remove-"*"~1")
         echo "${STUB_PUSHED_PARENT:-install-commit-sha}" ;;
     "status --porcelain") [ -e .changed ] && echo " M changed" ;;
+    "show --name-only --format= HEAD")
+        echo "${STUB_COMMITTED-.github/workflows/git-cicd-manual-update-vendored.yml}" ;;
     "ls-remote https://github.com/mangimangi/git-vendored.git refs/heads/main")
         [ -n "${STUB_NO_HEAD:-}" ] || printf '%s\trefs/heads/main\n' "$HEAD_SHA" ;;
     "ls-remote --tags --refs https://github.com/mangimangi/git-vendored.git")
@@ -87,6 +90,12 @@ echo "release install.sh [$*] checkout=$VENDOR_CHECKOUT" >> "$STUB_LOG"
 mkdir -p .vendored/manifests
 echo "$1" > .vendored/manifests/git-vendored.version
 echo "# git-vendored $1" > .vendored/install
+mkdir -p .vendored/pkg/git-vendored
+if [ -n "${STUB_SAME_JOBS:-}" ]; then
+    echo "# jobs under test" > .vendored/pkg/git-vendored/jobs.json
+else
+    echo "# jobs $1" > .vendored/pkg/git-vendored/jobs.json
+fi
 REL
         ;;
 esac
@@ -185,8 +194,32 @@ case "$1" in
                 [ -n "${STUB_NO_REGISTER:-}" ] && exit 0
                 echo '{"repo": "mangimangi/git-vendored"}' > .vendored/manifests/git-vendored.registry
                 exit 0 ;;
+            "mangimangi/git-cicd  ")
+                # The released git-cicd: a program that generates the
+                # workflow from git-vendored's jobs.json and verifies it.
+                mkdir -p .vendored/pkg/git-cicd .vendored/configs
+                echo '{"jobs": {}}' > .vendored/configs/git-cicd.json
+                cat > .vendored/pkg/git-cicd/git-cicd <<'CICD'
+#!/bin/bash
+echo "git-cicd $*" >> "$STUB_LOG"
+wf=.github/workflows/git-cicd-manual-update-vendored.yml
+case "$1" in
+    generate)
+        mkdir -p .github/workflows
+        cat .vendored/pkg/git-vendored/jobs.json > "$wf" ;;
+    verify)
+        if [ -n "${STUB_VERIFY_PASSES:-}" ] || cmp -s .vendored/pkg/git-vendored/jobs.json "$wf"; then
+            echo "workflows match config"
+            exit 0
+        fi
+        echo "the workflows do not match the config"
+        exit 1 ;;
+esac
+CICD
+                chmod +x .vendored/pkg/git-cicd/git-cicd
+                exit 0 ;;
             "all  ")
-                echo "all overrides=${GIT_DEPS_OVERRIDES:-}" >> "$STUB_LOG"
+                echo "all overrides=${GIT_DEPS_OVERRIDES:-} no_regenerate=${GIT_VENDORED_NO_REGENERATE:-}" >> "$STUB_LOG"
                 [ -n "${STUB_ALL_FAIL:-}" ] && exit 4
                 m=.vendored/manifests/git-vendored
                 if [ -n "${GIT_DEPS_OVERRIDES:-}" ]; then
@@ -206,6 +239,17 @@ case "$1" in
                             echo "::error::no-such-vendor could not be read (git-deps could not read x); it was not installed"
                         }
                         exit "${STUB_UNREADABLE_EXIT:-1}"
+                    fi
+                    if [ -x .vendored/pkg/git-cicd/git-cicd ]; then
+                        # The regenerate cases: the commit under test ships
+                        # its jobs.json and regenerates git-cicd's workflows.
+                        cp "$CHECKOUT_DIR/templates/jobs.json" .vendored/pkg/git-vendored/jobs.json
+                        if [ -n "${GIT_VENDORED_NO_REGENERATE:-}" ]; then
+                            echo "git-cicd generate: not run (GIT_VENDORED_NO_REGENERATE is set, for a test)"
+                        elif [ -z "${STUB_NO_REGEN:-}" ]; then
+                            .vendored/pkg/git-cicd/git-cicd generate
+                            echo "git-cicd generate: workflows changed: .github/workflows/git-cicd-manual-update-vendored.yml"
+                        fi
                     fi
                     echo "${STUB_UPGRADE_RECORDS:-$sha}" > "$m.version"
                     echo "$sha" > "$m.commit"
@@ -234,6 +278,9 @@ case "$1" in
         echo x > .vendored/pkg/git-semver/git-semver
         echo "${STUB_WRITE_VERSION:-$version}" > .vendored/manifests/git-semver.version
         echo "sha-$version" > .vendored/manifests/git-semver.commit
+        [ -n "${STUB_NO_REGISTRY:-}" ] || \
+            echo '{"repo": "mangimangi/git-semver", "allowed": ["a"]}' \
+            > .vendored/manifests/git-semver.registry
         printf '%s\n' .vendored/pkg/git-semver/git-semver ${STUB_EXTRA_FILE:-} \
             > .vendored/manifests/git-semver.files
         ;;
@@ -254,6 +301,16 @@ case "$1" in
         echo "check branch=$CICD_SOURCE_BRANCH head=$GITHUB_HEAD_REF" >> "$STUB_LOG"
         if [ "$CICD_SOURCE_BRANCH" = chore/not-a-removal ]; then
             exit "${STUB_OTHER_BRANCH_STATUS:-1}"
+        fi
+        if [ "$CICD_SOURCE_BRANCH" = owner/set-automerge ]; then
+            grep -q '"automerge": true' .vendored/manifests/git-semver.registry || exit 9
+            exit "${STUB_AUTOMERGE_STATUS:-0}"
+        fi
+        if [ "$CICD_SOURCE_BRANCH" = owner/widen-allowed ]; then
+            grep -q 'widened/\*\*' .vendored/manifests/git-semver.registry || exit 9
+            [ -n "${STUB_WIDEN_UNNAMED:-}" ] || \
+                echo ".vendored/manifests/git-semver.registry changes vendor-owned field: allowed"
+            exit "${STUB_WIDEN_STATUS:-1}"
         fi
         exit "${STUB_CHECK_STATUS:-0}"
         ;;
@@ -288,6 +345,7 @@ STUB
     export CHECKOUT_DIR="$WORK"
     mkdir -p "$WORK/templates"
     echo "# the installer under test" > "$WORK/templates/install"
+    echo "# jobs under test" > "$WORK/templates/jobs.json"
 }
 
 run_step() { run env PATH="$BIN" "$@" bash "$ROOT/ci/real-install.sh"; }
@@ -307,11 +365,11 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "python3 [.vendored/check] [--base] [install-commit-sha]"
     logged "check branch=chore/install-git-semver head=chore/install-git-semver"
     logged "git init -q ."
-    [ "$(count 'python3 [.vendored/install]')" -eq 25 ]
+    [ "$(count 'python3 [.vendored/install]')" -eq 32 ]
     ! logged "gh_token=$SENTINEL"
-    [ "$(count 'gh_token=<unset> others=')" -eq 47 ]
-    [ "$(count 'commit -q -m')" -eq 32 ]
-    [ "$(count 'install.sh [7.8.9]')" -eq 8 ]
+    [ "$(count 'gh_token=<unset> others=')" -eq 60 ]
+    [ "$(count 'commit -q -m')" -eq 42 ]
+    [ "$(count 'install.sh [7.8.9]')" -eq 9 ]
     no_scratch_left
 }
 
@@ -324,10 +382,10 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     [[ "$output" != *"anonymous run only"* ]]
     [[ "$output" != *"$SENTINEL"* ]]
     [[ "$output" != *outer* ]]
-    [ "$(count 'gh_token=<unset> others=')" -eq 47 ]
-    [ "$(count "gh_token=$SENTINEL others=")" -eq 47 ]
+    [ "$(count 'gh_token=<unset> others=')" -eq 60 ]
+    [ "$(count "gh_token=$SENTINEL others=")" -eq 60 ]
     ! logged "others=outer"
-    [ "$(count 'install.sh [7.8.9]')" -eq 16 ]
+    [ "$(count 'install.sh [7.8.9]')" -eq 18 ]
     no_scratch_left
 }
 
@@ -335,14 +393,14 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     run_step CICD_WRITE_TOKEN=
     [ "$status" -eq 0 ]
     [[ "$output" == *"anonymous run only"* ]]
-    [ "$(count 'install.sh [7.8.9]')" -eq 8 ]
+    [ "$(count 'install.sh [7.8.9]')" -eq 9 ]
 }
 
 @test "the checkout's extraheader is copied into the scratch, its value never printed" {
     run_step CICD_WRITE_TOKEN="$SENTINEL"
     [ "$status" -eq 0 ]
     logged "git -C $WORK get-regexp"
-    [ "$(wc -l < "$STUB_GIT_CONFIG")" -eq 22 ]
+    [ "$(wc -l < "$STUB_GIT_CONFIG")" -eq 28 ]
     while IFS=$'\t' read -r dir key value; do
         [[ "$dir" == "$WORK/.real-install."* ]]
         [ "$key" = "http.https://github.com/.extraheader" ]
@@ -642,6 +700,43 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     [[ "$output" == *"the removal of git-semver passed the vendor check on another branch"* ]]
 }
 
+# ── a repository-owned registry field (gv-8c5a) ───────────────────────────
+
+@test "registry: automerge set passes the check on its branch, allowed widened fails it" {
+    run_step
+    [ "$status" -eq 0 ]
+    logged "git checkout -q -b owner/set-automerge"
+    logged "check branch=owner/set-automerge head=owner/set-automerge"
+    logged "git checkout -q -b owner/widen-allowed"
+    logged "check branch=owner/widen-allowed head=owner/widen-allowed"
+    [[ "$output" == *"git-semver's registry: automerge may change on an ordinary branch, allowed may not"* ]]
+    [[ "$output" == *"anonymous run, case registry, passed"* ]]
+}
+
+@test "registry: no .registry after the install fails the step" {
+    run_step STUB_NO_REGISTRY=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"git-semver has no .registry after its install"* ]]
+}
+
+@test "registry: the check failing on automerge fails the step" {
+    run_step STUB_AUTOMERGE_STATUS=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"setting automerge in git-semver's registry failed the vendor check"* ]]
+}
+
+@test "registry: the check passing on a widened allowed fails the step" {
+    run_step STUB_WIDEN_STATUS=0
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"widening allowed in git-semver's registry passed the vendor check"* ]]
+}
+
+@test "registry: a violation that does not name allowed fails the step" {
+    run_step STUB_WIDEN_UNNAMED=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"expected in the output: .vendored/manifests/git-semver.registry changes vendor-owned field: allowed"* ]]
+}
+
 # ── from an installed release (gv-27ec) ───────────────────────────────────
 
 @test "upgrade: the newest release, registered, hands over to the commit under test" {
@@ -655,7 +750,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     [[ "$output" == *"all from registered git-vendored 0.2.0 ended at $CHECKOUT_SHA"* ]]
     [[ "$output" == *"anonymous run, case upgrade, passed"* ]]
     # The override is set for that run and the unreadable case's.
-    [ "$(grep -c "^all overrides=https" "$STUB_LOG")" -eq 2 ]
+    [ "$(grep -c "^all overrides=https" "$STUB_LOG")" -eq 4 ]
     # Between the release's registration and the first overridden all (the
     # upgrade case's), git-semver 0.1.2 is installed: a vendor that sorts
     # before git-vendored, as the update job meets one.
@@ -663,7 +758,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
              /python3 \[.vendored\/install\] \[mangimangi\/git-semver\] \[--version\] \[0.1.2\]/ && sem { sem = "ordered" }
              /^all overrides=https/ { print sem; exit }' "$STUB_LOG"
     [ "$output" = ordered ]
-    [ "$(grep -cx "all overrides=" "$STUB_LOG")" -eq 1 ]
+    [ "$(grep -cx "all overrides= no_regenerate=" "$STUB_LOG")" -eq 1 ]
 }
 
 @test "upgrade: the newest release is the highest v<X.Y.Z> tag" {
@@ -752,7 +847,7 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "python3 [.vendored/install] [mangimangi/git-semver] [--version] [0.1.2]"
     [[ "$output" == *"all went past the unreadable no-such-vendor: git-semver 0.5.0 and git-vendored $CHECKOUT_SHA installed"* ]]
     [[ "$output" == *"anonymous run, case unreadable, passed"* ]]
-    [ "$(grep -c "^all overrides=https" "$STUB_LOG")" -eq 2 ]
+    [ "$(grep -c "^all overrides=https" "$STUB_LOG")" -eq 4 ]
 }
 
 @test "unreadable: all exiting 0 fails the step" {
@@ -900,4 +995,54 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     run_step STUB_BARE_ONE=1
     [ "$status" -ne 0 ]
     [[ "$output" == *"expected in the output: .vendored/install file://"* ]]
+}
+
+# ── regenerate (gv-5bd7) ──────────────────────────────────────────────────
+
+@test "regenerate cases run by name in both runs" {
+    run_step CICD_WRITE_TOKEN="$SENTINEL"
+    [ "$status" -eq 0 ]
+    for name in regenerate regenerate-control; do
+        [[ "$output" == *"real-install: anonymous run, case $name, passed"* ]]
+        [[ "$output" == *"real-install: token (CICD_WRITE_TOKEN) run, case $name, passed"* ]]
+    done
+}
+
+@test "regenerate: from 0.3.3 with git-cicd including the shipped jobs, the update regenerates the workflow" {
+    run_step
+    [ "$status" -eq 0 ]
+    logged "release install.sh [0.3.3]"
+    logged "register handover=0.3.3 version=0.3.3"
+    logged "python3 [.vendored/install] [mangimangi/git-cicd]"
+    logged "all overrides=https://github.com/mangimangi/git-vendored.git=$CHECKOUT_SHA no_regenerate="
+    logged "all overrides=https://github.com/mangimangi/git-vendored.git=$CHECKOUT_SHA no_regenerate=1"
+    logged "check branch=chore/install-git-vendored head=chore/install-git-vendored"
+    [[ "$output" == *"all from git-vendored 0.3.3 to $CHECKOUT_SHA regenerated .github/workflows/git-cicd-manual-update-vendored.yml in the update's commit; git-cicd verify and the vendor check pass"* ]]
+    [[ "$output" == *"without the regeneration, git-cicd verify fails after the same update (control)"* ]]
+}
+
+@test "regenerate: a release shipping this commit's jobs.json fails the step" {
+    run_step STUB_SAME_JOBS=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"git-vendored 0.3.3 ships the jobs.json of the commit under test: nothing to regenerate"* ]]
+}
+
+@test "regenerate: an update that does not regenerate fails the step" {
+    run_step STUB_NO_REGEN=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"the update did not say that git-cicd generate changed .github/workflows/git-cicd-manual-update-vendored.yml"* ]]
+    [[ "$output" == *"case regenerate, failed"* ]]
+}
+
+@test "regenerate: the workflow missing from the update's commit fails the step" {
+    run_step STUB_COMMITTED=
+    [ "$status" -eq 1 ]
+    [[ "$output" == *".github/workflows/git-cicd-manual-update-vendored.yml is not in the update's commit"* ]]
+}
+
+@test "regenerate-control: verify passing without the regeneration fails the step" {
+    run_step STUB_VERIFY_PASSES=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"git-cicd verify passes without the regeneration: the regenerate case proves nothing"* ]]
+    [[ "$output" == *"case regenerate-control, failed"* ]]
 }

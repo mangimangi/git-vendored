@@ -100,6 +100,8 @@ In a repository that uses git-cicd, the update runs as the `update-vendored` job
 
 The update first brings git-vendored itself to the target version and installs the rest with that version's code. Run for `all`, `git-vendored` or git-vendored's repo, the installed `.vendored/install` resolves the target git-vendored (`--version`, default `latest`) from its tags (`git ls-remote --tags`) and its labels (see [Labels](#labels-versions-a-publisher-ruled-out)), or at an override (see [Installing at an override](#installing-at-an-override-for-a-test)), and when that is not the installed version it clones it at `v<X.Y.Z>` into a temporary directory outside the repository and runs that version's installer with the same arguments (`GIT_VENDORED_HANDOVER` is set for that run, so it does not hand over again). So a defect in the installed installer (version resolution, fetching vendors, manifests, pull requests) does not stop the update: a repository whose installed version is defective runs the same job, `.vendored/install all --pr` (the `update-vendored` job, or `install-vendored.yml`). This holds for every installed version from 0.1.0 on. If the handover cannot list or fetch git-vendored, it fails with `::error::` and does not fall back to the installed code.
 
+**git-cicd's workflows are regenerated.** When git-cicd is installed in the repository (`.vendored/pkg/git-cicd/git-cicd` and `.vendored/configs/git-cicd.json` exist), an install or update that changed a vendor ends by running `.vendored/pkg/git-cicd/git-cicd generate` from the repository's root, with the git-cicd installed now, so a vendor's new jobs file (such as git-vendored's `jobs.json`) reaches the generated `.github/workflows/git-cicd-*.yml` in the same commit and pull request; it says in one line which workflows changed, or that none did. When git-cicd itself is the last vendor the run changed, its own installer has just generated them and nothing is run again. Without git-cicd nothing is run. If `generate` fails, its message and the reason are printed on stderr, the pull request (`--pr`) is still opened with the vendor changes and a section saying why the workflows were not regenerated, and the run exits non-zero.
+
 `all` includes git-vendored even when it was bootstrapped with `install.sh` and has no registry or config: it is updated first and registered (`.vendored/manifests/git-vendored.registry`, plus `.vendored/configs/git-vendored.json` as `{}` when missing); `.vendored/install git-vendored` does the same. No workflow is added on such an update.
 
 A repository on a version before 0.1.0 has no handover. Its one repair is the bootstrap installer, run from the repository's root:
@@ -213,6 +215,8 @@ CICD_WRITE_TOKEN=<token> python3 .vendored/remove my-vendor --pr
 ```
 
 From the current commit it creates `chore/remove-my-vendor`, makes one commit holding exactly the removal, pushes the branch to `origin` and opens a pull request into the branch it started from, prints the pull request's URL, and checks the starting branch out again. It implies `--force` (no prompt). The token rules, the push and the pull request call are those of `.vendored/install --pr`: the write token (`CICD_WRITE_TOKEN`, else the deprecated `VENDOR_PAT`) pushes the branch (sent as an HTTP header for `origin`, never printed or written to `.git/config`) and opens the pull request, so its checks run; workflow files the vendor's manifest lists are removed in the same commit, and if the token may not write workflows the push is retried without them and the pull request lists them, as install does. The pull request says what was removed (the vendor, its version and commit as recorded, the number of files) and that the vendor check accepts it on this branch. **Auto-merge is never requested**, whatever the vendor's `automerge` says: the repository's owner merges a removal.
+
+When git-cicd is installed, the removal regenerates its workflows as an install does (see [How Updates Work](#how-updates-work)): `.vendored/pkg/git-cicd/git-cicd generate` runs after the files are removed and before the `--pr` commit, which carries what it changed; if it fails (a config that still includes the removed vendor's jobs file), the pull request is still opened, says why, and the command exits non-zero.
 
 A package vendor is removed the same way, by its vendor name (`.vendored/remove <name>`, `--pr` on `chore/remove-<name>`); the other packages of its repository are other vendors and stay.
 
@@ -361,6 +365,8 @@ On every install, add or update, the registry is that of the installed version:
 
 The repository's own `.vendored/configs/<vendor>.json` is never overwritten: its keys keep their values (a key `install.sh` adds is kept). If the installed version ships no registry at all, the existing one is kept unchanged. So when a vendor changes which files it allows (git-cicd v0.0.4 allows `.github/workflows/git-cicd-*.yml` where v0.0.2 allowed `.github/workflows/git-cicd.yml`), `.vendored/check` uses the new rules as soon as the install is merged.
 
+The repository changes its own fields by editing the `.registry` file in an ordinary pull request (for example to set `"automerge": true`): `.vendored/check` allows a change to `private`, `automerge` or `dependency_mode`, and rejects one to any vendor-owned field, naming the file and the fields (see [Protection Rules](#protection-rules)).
+
 ### Dependencies (`deps.json`)
 
 A vendor repo may include a `deps.json` at its root to declare dependencies on other vendors. When a consumer installs the vendor with `--deps=install`, missing dependencies are automatically installed.
@@ -400,7 +406,8 @@ Dependency modes (`--deps`):
 
 `.vendored/check` runs on every PR via `check-vendor.yml`:
 
-- Files listed in `.vendored/manifests/<vendor>.files` cannot be modified, nor the vendor's own `.files`, `.version`, `.commit`, `.registry`, `.deps`, `.post-installed` (and `.schema`) manifests
+- Files listed in `.vendored/manifests/<vendor>.files` cannot be modified, nor the vendor's own `.files`, `.version`, `.commit`, `.deps`, `.post-installed` (and `.schema`) manifests
+- The vendor's `.registry` may change only in its repository-owned fields (`private`, `automerge`, `dependency_mode`). A change to a vendor-owned field (`repo`, `package`, `install_branch`, `protected`, `allowed`, `dogfood`, `support`, the installer's one definition), to a field in neither set (unknown means protected), a registry that is not valid JSON, or one deleted while the vendor stays installed is a violation; the message names the file and the fields. A `.registry` new on the branch is a violation too
 - Exception: files matching `allowed` patterns in config can be edited
 - Exception: PRs from branches matching `install_branch` prefix bypass checks for that vendor
 - `allowed` and `install_branch` are read from the vendor's registry at the base branch (the registry on the branch only for a vendor new on it), so a pull request cannot widen the exemptions it is checked against; `.vendored/install --pr` names an update's branch from the registry as it was before the update
