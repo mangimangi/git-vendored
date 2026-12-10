@@ -25,11 +25,6 @@
       "git-semver": "0.3.0",
       "git-cicd": "0.4.0",
       "registered": true
-    },
-    "consumers-2026-11": {
-      "git-vendored": "0.0.31",
-      "git-semver": "0.1.1",
-      "git-cicd": "0.1.0"
     }
   }
 }
