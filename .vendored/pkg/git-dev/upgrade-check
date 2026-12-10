@@ -26,21 +26,27 @@ import urllib.parse
 from pathlib import Path
 
 # Kept equal to git-dev's VERSION (a test compares them).
-VERSION = "0.2.1"
+VERSION = "0.3.1"
 
 TOOLS = ("git-vendored", "git-semver", "git-cicd", "git-host")
 REQUIRED_TOOLS = ("git-vendored", "git-semver", "git-cicd")
 BASELINES_ENV = "UPGRADE_CHECK_BASELINES"
 
-# The version requests a baseline resolves at run time: the newest release,
-# and the release before it (the second-highest version tag; nothing is
-# skipped by label). What an update is expected to install is another
-# matter: the newest release no label rules out (Tags.released).
+# The version requests a baseline resolves at run time: the newest release
+# no defect or eol label rules out (Tags.released), and the release before
+# that one, also skipping labelled releases. A request naming X.Y.Z is that
+# version; when it is labelled the baseline could not be checked (a stated
+# reason, which does not fail the check).
 LATEST = "latest"
 PREVIOUS = "previous"
 REQUESTS = (LATEST, PREVIOUS)
 # A baseline's key saying git-vendored is registered after the start.
 REGISTERED = "registered"
+# A tool's key, beside its source, naming the package it is released as: its
+# versions are then the tags <package>/vX.Y.Z of the source, its labels the
+# keys <package>/vX.Y.Z, and it is installed as <source>:<package>.
+PACKAGE = "package"
+PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 # A publisher's labels: git-deps.labels.json at the root of its default
 # branch, format 1 ({"format": 1, "versions": {"<tag>": [{"name": ...}]}}),
@@ -60,6 +66,31 @@ STEP_COMMIT = "to the commit under test"
 # The first git-vendored whose installed installer hands an update over to
 # the target git-vendored (git-vendored README, "How Updates Work").
 HANDOVER_FROM = (0, 1, 0)
+# The first git-vendored whose installer reads labels: an update it makes is
+# expected at the newest release no label rules out; one an older installer
+# makes, at the newest tag.
+READS_LABELS = (0, 3, 0)
+# The first git-vendored that regenerates git-cicd's workflows itself after
+# an install, update or removal. After an update an older one made, workflows
+# that no longer match a changed shipped job are a known result.
+REGENERATES = (0, 4, 1)
+# The first git-vendored that keeps a repository's root tag series apart
+# from a package's: from 0.0.32 it lists a vendor's tags with git and leaves
+# out every <package>/vX.Y.Z (version_tags, templates/install). 0.0.31 and
+# older take whatever tag GitHub's latest release has (gh api
+# repos/<repo>/releases/latest) and record it less a leading "v": a package
+# tag is recorded as it is (git-cicd/v0.6.1), and so expected.
+KEEPS_SERIES_APART = (0, 0, 32)
+
+# The jobs a tool ships for a repository's git-cicd config to include, as a
+# real repository does: git-vendored's update-vendored and remove-vendored,
+# each limited to CICD_WRITE_TOKEN.
+SHIPPED_JOBS = {
+    ".vendored/pkg/git-vendored/jobs.json": {
+        "update-vendored": {"secrets": ["CICD_WRITE_TOKEN"]},
+        "remove-vendored": {"secrets": ["CICD_WRITE_TOKEN"]},
+    },
+}
 
 # No token value is ever printed: each is removed from all output. The
 # declarable secrets never reach a command in a scratch repository (nothing
@@ -110,10 +141,13 @@ tools, then to the commit under test, and prove each upgrade.
 For each baseline in baselines.json (beside this script, or the file named by
 --baselines or $UPGRADE_CHECK_BASELINES), in a fresh scratch repository:
 
-  1. start: bootstrap git-vendored at the baseline version (latest,
-     previous: the release before the newest, or X.Y.Z), install the other
-     tools at theirs, register git-vendored when the baseline says
-     "registered": true, write a git-cicd and a git-semver config; commit
+  1. start: bootstrap git-vendored at the baseline version (latest: the
+     newest release no label rules out, previous: the one before it, or
+     X.Y.Z; a labelled X.Y.Z could not be checked, which fails nothing),
+     install the other tools at theirs (a tool naming a package: from its
+     series <package>/vX.Y.Z, as <source>:<package>), register git-vendored
+     when the baseline says "registered": true, write a git-cicd config
+     including the jobs the tools ship and a git-semver config; commit
   2. to the releases: .vendored/install all, as the update job runs it; commit
   3. to the commit under test: when the caller (the current directory) is a
      checkout of one of the tools, install that tool at the commit under test
@@ -122,17 +156,24 @@ For each baseline in baselines.json (beside this script, or the file named by
      does not have it); commit. Skipped, and said so, when the caller is not
      one of the tools.
 
-After steps 2 and 3 it proves: every tool at the expected version (the
-newest release that no defect or eol label in the source's
-git-deps.labels.json rules out, read by the check itself through git),
+After an update whose registry names a package, the tool is followed into
+that series (one more .vendored/install all). After an update that changed
+a shipped job, the workflows must match the config unless the git-vendored
+that made it is older than 0.4.1 (a known result: regenerated, said so).
+
+After steps 2 and 3 it proves: every tool at the expected version (by the
+installer that made the update: from git-vendored 0.3.0 the newest release
+no defect or eol label in the source's git-deps.labels.json rules out,
+read by the check itself through git; before it the newest tag),
 .vendored/check on each install commit, git-cicd generate (no change) and
 verify, git-cicd decide for each trigger, git-semver version and check-bump,
 git-host --version and git-host check finding every installed
 git-host.requires.json valid (no host is read), a second .vendored/install
 all changing nothing, and a clean git status.
 
-Exit codes: 0 every baseline passed; 1 a baseline failed or could not be
-checked (every baseline still runs); 2 a usage or baselines-file error.
+Exit codes: 0 every baseline passed (or names a labelled version); 1 a
+baseline failed or could not be checked (every baseline still runs); 2 a
+usage or baselines-file error.
 """
 
 
@@ -144,14 +185,17 @@ class StepFailed(Exception):
     """A step of one baseline failed, or could not be checked."""
 
     def __init__(self, step, tool, message, command=None, output="",
-                 unchecked=False):
+                 unchecked=False, stated=False):
         super().__init__(message)
         self.step = step
         self.tool = tool
         self.message = message
         self.command = command
         self.output = output
-        self.unchecked = unchecked
+        self.unchecked = unchecked or stated
+        # Could not be checked for a stated reason (a named version is
+        # labelled): reported, but it does not fail the check.
+        self.stated = stated
 
 
 # ── Output ──────────────────────────────────────────────────────────────────
@@ -193,19 +237,33 @@ def format_version(version):
     return ".".join(str(part) for part in version)
 
 
+RECORDED_TAG_RE = re.compile(r"^(\S+)/v(\d+)\.(\d+)\.(\d+)$")
+
+
+def recorded_tag(text):
+    """(package, (X, Y, Z)) of a version file that records a package's tag
+    <package>/vX.Y.Z (as git-vendored older than KEEPS_SERIES_APART does),
+    else None."""
+    match = RECORDED_TAG_RE.match(text.strip()) if isinstance(text, str) \
+        else None
+    return (match.group(1), tuple(int(part) for part in match.groups()[1:])) \
+        if match else None
+
+
 def default_baselines_path():
     return Path(os.path.realpath(__file__)).parent / "baselines.json"
 
 
 def load_baselines(path):
-    """Read a baselines file: ({tool: source}, {baseline: {tool: version}}).
+    """Read a baselines file: ({tool: source}, {baseline: {tool: version}},
+    {tool: package}).
 
     A version is 'latest' (the newest release, resolved at run time),
     'previous' (the release before the newest, resolved at run time) or
     X.Y.Z. Every baseline names git-vendored, git-semver and git-cicd, and
     may name git-host; every tool it names has a source. A
     baseline may say "registered": true (git-vendored is registered after
-    the start).
+    the start). A tool may name a "package" beside its source.
     """
     try:
         data = json.loads(Path(path).read_text())
@@ -219,6 +277,7 @@ def load_baselines(path):
                          "'tools' and 'baselines' objects")
     errors = []
     sources = {}
+    packages = {}
     for tool, entry in data["tools"].items():
         if tool not in TOOLS:
             errors.append(f"tools: unknown tool {tool!r} "
@@ -226,8 +285,15 @@ def load_baselines(path):
         elif not isinstance(entry, dict) or not isinstance(
                 entry.get("source"), str) or not entry["source"].strip():
             errors.append(f"tools: {tool}: expected {{\"source\": <git URL>}}")
+        elif PACKAGE in entry and not (
+                isinstance(entry[PACKAGE], str)
+                and PACKAGE_RE.match(entry[PACKAGE])):
+            errors.append(f"tools: {tool}: {PACKAGE}: expected a package name "
+                          "(one path segment: letters, digits, . _ -)")
         else:
             sources[tool] = entry["source"].strip()
+            if PACKAGE in entry:
+                packages[tool] = entry[PACKAGE]
     baselines = {}
     if not data["baselines"]:
         errors.append("baselines: no baseline")
@@ -255,7 +321,7 @@ def load_baselines(path):
         baselines[name] = dict(versions)
     if errors:
         raise UsageError(f"baselines file {path}:\n  " + "\n  ".join(errors))
-    return sources, baselines
+    return sources, baselines, packages
 
 
 def json_object(text):
@@ -416,70 +482,111 @@ def ruling_labels(labels, tag):
             if label.get("name") in RULES_OUT]
 
 
+def tag_version(name, package=None):
+    """(X, Y, Z) of a tag of the series: vX.Y.Z or X.Y.Z at the root,
+    <package>/vX.Y.Z for a package; None for a tag of another series."""
+    if package:
+        prefix = f"{package}/v"
+        return parse_version(name[len(prefix):]) \
+            if name.startswith(prefix) else None
+    return parse_version(name)
+
+
 class Tags:
-    """Each tool's version tags (git ls-remote) and labels (its
-    git-deps.labels.json), each read once per run."""
+    """Each tool's version tags (git ls-remote), per series (the root, or a
+    package's <package>/vX.Y.Z), and labels (its git-deps.labels.json), each
+    read once per run."""
 
     def __init__(self, sources, env, cwd):
         self.sources = sources
         self.env = env
         self.cwd = cwd
+        self.listed = {}
         self.cache = {}
         self.labels_cache = {}
 
-    def of(self, tool, step):
-        """{(X, Y, Z): tag name}; StepFailed (could not be checked) when the
-        source cannot be read."""
-        if tool not in self.cache:
-            source = self.sources[tool]
-            command = ["git", "ls-remote", "--tags", source]
-            code, out = run_git(command[1:], self.cwd, self.env)
-            if code != 0:
-                raise StepFailed(step, tool, f"{source} could not be read",
-                                 command, out, unchecked=True)
+    def of(self, tool, step, package=None):
+        """{(X, Y, Z): tag name} of the series; StepFailed (could not be
+        checked) when the source cannot be read."""
+        if (tool, package) not in self.cache:
+            if tool not in self.listed:
+                source = self.sources[tool]
+                command = ["git", "ls-remote", "--tags", source]
+                code, out = run_git(command[1:], self.cwd, self.env)
+                if code != 0:
+                    raise StepFailed(step, tool, f"{source} could not be read",
+                                     command, out, unchecked=True)
+                self.listed[tool] = [
+                    line.split("\t")[-1][len("refs/tags/"):]
+                    for line in out.splitlines()
+                    if line.split("\t")[-1].startswith("refs/tags/")
+                    and not line.endswith("^{}")]
             tags = {}
-            for line in out.splitlines():
-                ref = line.split("\t")[-1]
-                if not ref.startswith("refs/tags/") or ref.endswith("^{}"):
-                    continue
-                name = ref[len("refs/tags/"):]
-                version = parse_version(name)
-                if version and (version not in tags or name.startswith("v")):
+            for name in self.listed[tool]:
+                version = tag_version(name, package)
+                if version and (version not in tags or name.startswith("v")
+                                or package):
                     tags[version] = name
-            self.cache[tool] = tags
-        return self.cache[tool]
+            self.cache[(tool, package)] = tags
+        return self.cache[(tool, package)]
 
-    def newest(self, tool, step):
-        tags = self.of(tool, step)
+    def newest(self, tool, step, package=None):
+        """The newest tag of the series, labelled or not."""
+        tags = self.of(tool, step, package)
         if not tags:
+            where = f" in the series {package}/vX.Y.Z" if package else ""
             raise StepFailed(step, tool, f"{self.sources[tool]} has no "
-                             "version tag", ["git", "ls-remote", "--tags",
-                                             self.sources[tool]])
+                             f"version tag{where}",
+                             ["git", "ls-remote", "--tags",
+                              self.sources[tool]])
         return max(tags)
 
-    def previous(self, tool, step):
-        """The release before the newest (the second-highest version tag;
-        nothing is skipped by label), and whether the tool has only one
-        release (then it is that one)."""
-        self.newest(tool, step)
-        versions = sorted(self.of(tool, step))
-        return (versions[-2], False) if len(versions) > 1 else (versions[0],
-                                                                 True)
+    def unlabelled(self, tool, step, package=None):
+        """The series' versions no defect or eol label rules out, newest
+        first. StepFailed when every one is ruled out."""
+        self.newest(tool, step, package)
+        tags = self.of(tool, step, package)
+        labels = self.labels(tool, step)
+        found = [version for version in sorted(tags, reverse=True)
+                 if not ruling_labels(labels, tags[version])]
+        if not found:
+            raise StepFailed(step, tool, f"every release of {tool}"
+                             + (f" ({package}/…)" if package else "")
+                             + f" is ruled out by a label in {LABELS_FILE} of "
+                             f"{self.sources[tool]}: an update installs "
+                             "nothing")
+        return found
 
-    def resolve(self, tool, request, step):
-        """The version and tag a baseline's request names."""
+    def previous(self, tool, step, package=None):
+        """The release before the newest no label rules out, also skipping
+        labelled releases, and whether there is only one such release (then
+        it is that one)."""
+        versions = self.unlabelled(tool, step, package)
+        return (versions[1], False) if len(versions) > 1 else (versions[0],
+                                                                True)
+
+    def resolve(self, tool, request, step, package=None):
+        """The version and tag a baseline's request names. A named version
+        that is labelled could not be checked, for that stated reason."""
         if request == LATEST:
-            version = self.newest(tool, step)
+            version = self.released(tool, step, package)
         elif request == PREVIOUS:
-            version = self.previous(tool, step)[0]
+            version = self.previous(tool, step, package)[0]
         else:
             version = parse_version(request)
-            if version not in self.of(tool, step):
+            if version not in self.of(tool, step, package):
                 raise StepFailed(step, tool, f"{tool} {request} has no tag in "
-                                 f"{self.sources[tool]}",
+                                 f"{self.sources[tool]}"
+                                 + (f" (series {package}/vX.Y.Z)"
+                                    if package else ""),
                                  ["git", "ls-remote", "--tags",
                                   self.sources[tool]])
-        return version, self.of(tool, step)[version]
+            tag = self.of(tool, step, package)[version]
+            ruling = ruling_labels(self.labels(tool, step), tag)
+            if ruling:
+                raise StepFailed(step, tool, f"{request} is labelled "
+                                 f"{', '.join(ruling)}", stated=True)
+        return version, self.of(tool, step, package)[version]
 
     def labels(self, tool, step):
         """{tag: [label, ...]} of the tool's source: its git-deps.labels.json
@@ -523,18 +630,18 @@ class Tags:
             raise StepFailed(step, tool, f"{LABELS_FILE} of {source} cannot be "
                              f"read: {exc}", show, text, unchecked=True)
 
-    def released(self, tool, step):
-        """The release an update installs: the newest version tag no defect
-        or eol label rules out. StepFailed when every one is ruled out."""
-        self.newest(tool, step)
-        tags = self.of(tool, step)
-        labels = self.labels(tool, step)
-        for version in sorted(tags, reverse=True):
-            if not ruling_labels(labels, tags[version]):
-                return version
-        raise StepFailed(step, tool, f"every release of {tool} is ruled out "
-                         f"by a label in {LABELS_FILE} of "
-                         f"{self.sources[tool]}: an update installs nothing")
+    def released(self, tool, step, package=None):
+        """The newest release of the series no defect or eol label rules
+        out. StepFailed when every one is ruled out."""
+        return self.unlabelled(tool, step, package)[0]
+
+    def expected(self, tool, step, package, reads_labels):
+        """The version an update is expected to reach: the newest release
+        no label rules out when the installer making it reads labels, else
+        the newest tag."""
+        if reads_labels:
+            return self.released(tool, step, package)
+        return self.newest(tool, step, package)
 
 
 # ── One baseline ────────────────────────────────────────────────────────────
@@ -548,6 +655,15 @@ class Baseline:
                          if tool in TOOLS}
         self.registered = requests.get(REGISTERED) is True
         self.ctx = ctx
+        # The series each tool's versions come from: the baseline's package,
+        # or the one an update's registry names from then on (followed).
+        self.packages = {tool: ctx.packages.get(tool) for tool in TOOLS}
+        self.followed = {}
+        # Known results met on the way (said in a line, and in the result).
+        self.known = []
+        # Versions recorded in an old installer's form, accepted (said in a
+        # line, and in the result).
+        self.old_forms = []
         self.out = ctx.out
         self.home = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=ctx.scratch))
         self.repo = self.home / "repo"
@@ -618,8 +734,23 @@ class Baseline:
         return self.run("git-vendored", command, what=what, env=env)[1]
 
     def installed_version(self, tool):
+        """The installed X.Y.Z, also when the version file records it in an
+        old installer's form (<package>/vX.Y.Z)."""
         text = self.manifest(tool, "version")
-        return parse_version(text) if text else None
+        if not text:
+            return None
+        tagged = recorded_tag(text)
+        return tagged[1] if tagged else parse_version(text)
+
+    def target(self, tool):
+        """What .vendored/install is given to add a tool: its source, and
+        :<package> for a package."""
+        target = install_target(self.ctx.sources[tool])
+        package = self.packages[tool]
+        return f"{target}:{package}" if package else target
+
+    def head(self):
+        return self.git("rev-parse", "HEAD").strip()
 
     # the steps
 
@@ -627,19 +758,38 @@ class Baseline:
         """Run the steps; raise StepFailed at the first failure."""
         self.start()
         self.step = STEP_RELEASES
-        commits = self.to_releases()
-        self.prove(commits)
+        chooser = self.installed_version("git-vendored")
+        commits = self.to_releases(chooser)
+        maker = self.maker(chooser)
+        commits = self.follow(commits)
+        commits = self.hold_workflows(commits, maker)
+        self.prove(commits, chooser=chooser, maker=maker)
         self.step = STEP_COMMIT
         if self.ctx.tool is None:
             self.say(f"skipped: the caller ({self.ctx.caller_desc}) is not "
                      "a checkout of one of the tools")
             return
+        chooser = self.installed_version("git-vendored")
         commits, overrides = self.to_commit_under_test()
-        self.prove(commits, overrides)
+        # git-vendored at the commit under test makes this update itself.
+        maker = None if self.ctx.tool == "git-vendored" else \
+            self.maker(chooser)
+        commits = self.follow(commits, overrides)
+        commits = self.hold_workflows(commits, maker)
+        self.prove(commits, overrides, chooser=chooser, maker=maker)
+
+    def maker(self, chooser):
+        """The git-vendored that made a step's updates: the one installed
+        before the step (the chooser) when it has no handover, else the one
+        it handed over to, now installed."""
+        if chooser is not None and chooser < HANDOVER_FROM:
+            return chooser
+        return self.installed_version("git-vendored")
 
     def start(self):
         tags = self.ctx.tags
-        versions = {tool: tags.resolve(tool, request, self.step)
+        versions = {tool: tags.resolve(tool, request, self.step,
+                                       self.packages[tool])
                     for tool, request in self.requests.items()}
         self.baseline_vendored = versions["git-vendored"][0]
         if self.baseline_vendored < READS_WITH_GIT and not (
@@ -652,11 +802,26 @@ class Baseline:
                 "GITHUB_TOKEN set (a git-cicd job is given GITHUB_TOKEN)",
                 unchecked=True)
         for tool, request in self.requests.items():
-            if request == PREVIOUS and tags.previous(tool, self.step)[1]:
-                self.say(f"note: {tool} has only one release "
-                         f"({format_version(versions[tool][0])}), so there is "
-                         "no release before the newest: the baseline starts "
-                         "it at that one")
+            package = self.packages[tool]
+            if request == PREVIOUS and tags.previous(tool, self.step,
+                                                     package)[1]:
+                self.say(f"note: {tool} has only one release no label rules "
+                         f"out ({format_version(versions[tool][0])}), so there "
+                         "is no release before the newest: the baseline "
+                         "starts it at that one")
+            labels = tags.labels(tool, self.step)
+            skipped = sorted(
+                tag for version, tag in tags.of(tool, self.step,
+                                                package).items()
+                if version > versions[tool][0] and ruling_labels(labels, tag))
+            if request in REQUESTS and skipped:
+                self.say(f"note: {tool} {request} is {versions[tool][1]}, "
+                         f"skipping {', '.join(skipped)}, ruled out by a "
+                         f"label in {LABELS_FILE}")
+        for tool, package in self.packages.items():
+            if package and tool in versions:
+                self.say(f"{tool} is the package {package} of its source "
+                         f"(tags {package}/vX.Y.Z)")
         described = ", ".join(f"{tool} {format_version(versions[tool][0])}"
                               for tool in TOOLS if tool in versions)
         if self.registered:
@@ -669,9 +834,11 @@ class Baseline:
 
         version, tag = versions["git-vendored"]
         source = self.ctx.sources["git-vendored"]
-        checkout = self.home / f"git-vendored-{tag}"
+        package = self.packages["git-vendored"]
+        checkout = self.home / "git-vendored-bootstrap"
+        script = f"{package}/install.sh" if package else "install.sh"
         self.say(f"bootstrap git-vendored {format_version(version)} "
-                 f"(clone {tag}, run its install.sh with VENDOR_CHECKOUT)")
+                 f"(clone {tag}, run its {script} with VENDOR_CHECKOUT)")
         clone = ["git", "-c", "advice.detachedHead=false", "clone", "--quiet",
                  "--depth", "1", "--branch", tag, source, str(checkout)]
         code, output = self.run("git-vendored", clone, cwd=self.home,
@@ -680,10 +847,12 @@ class Baseline:
             raise StepFailed(self.step, "git-vendored",
                              f"{source} could not be read", clone, output,
                              unchecked=True)
+        env = {"VENDOR_CHECKOUT": str(checkout)}
+        if package:
+            env.update(VENDOR_PACKAGE=package, VENDOR_REF=tag)
         self.run("git-vendored",
-                 ["bash", str(checkout / "install.sh"), format_version(version)],
-                 what="the bootstrap failed",
-                 env={"VENDOR_CHECKOUT": str(checkout)})
+                 ["bash", str(checkout / script), format_version(version)],
+                 what="the bootstrap failed", env=env)
         shutil.rmtree(checkout, ignore_errors=True)
 
         for tool in TOOLS[1:]:
@@ -691,8 +860,7 @@ class Baseline:
                 continue
             version = format_version(versions[tool][0])
             self.say(f"install {tool} {version} with .vendored/install")
-            self.install([install_target(self.ctx.sources[tool]),
-                          "--version", version],
+            self.install([self.target(tool), "--version", version],
                          what=f"installing {tool} {version} failed")
         if self.registered:
             self.register(format_version(versions["git-vendored"][0]))
@@ -730,20 +898,33 @@ class Baseline:
             script.chmod(0o755)
             original = cicd.read_text() if cicd.is_file() else None
             base = json_object(original)
-            kinds = list(GIT_CICD_JOBS)
-            while kinds:
-                config = dict(base)
-                config["jobs"] = {name: GIT_CICD_JOBS[name] for name in kinds}
-                cicd.write_text(json.dumps(config, indent=2) + "\n")
-                code, _ = self.run("git-cicd", self.python(
-                    self.tool_path("git-cicd")) + ["validate"], check=False)
-                if code == 0:
+            include = self.shipped_jobs()
+            for includes in ([include, []] if include else [[]]):
+                kinds = list(GIT_CICD_JOBS)
+                while kinds:
+                    config = dict(base)
+                    config["jobs"] = {name: GIT_CICD_JOBS[name]
+                                      for name in kinds}
+                    if includes:
+                        config["include"] = includes
+                    cicd.write_text(json.dumps(config, indent=2) + "\n")
+                    code, _ = self.run("git-cicd", self.python(
+                        self.tool_path("git-cicd")) + ["validate"], check=False)
+                    if code == 0:
+                        break
+                    kinds.pop()
+                if kinds:
                     break
-                kinds.pop()
+                if includes:
+                    self.say("the installed git-cicd takes no config that "
+                             "includes the shipped jobs: they are left out")
             if kinds:
                 triggers = ", ".join(GIT_CICD_JOBS[k]["on"][0] for k in kinds)
-                self.say(f"write a git-cicd config with a job on {triggers}, "
-                         "and generate its workflows")
+                shipped = "".join(
+                    f", including {', '.join(entry['jobs'])} of "
+                    f"{entry['path']}" for entry in includes)
+                self.say(f"write a git-cicd config with a job on {triggers}"
+                         f"{shipped}, and generate its workflows")
                 self.run("git-cicd", self.python(self.tool_path("git-cicd"))
                          + ["generate"], what="git-cicd generate failed")
             else:
@@ -760,28 +941,127 @@ class Baseline:
             (self.repo / "VERSION").write_text("0.1.0\n")
             self.say("write a git-semver config with bump_on pull_request")
 
-    def to_releases(self):
+    def shipped_jobs(self):
+        """The include entries of the jobs the installed tools ship (each
+        file in SHIPPED_JOBS that exists, with the jobs it has)."""
+        entries = []
+        for path, jobs in SHIPPED_JOBS.items():
+            file = self.repo / path
+            if not file.is_file():
+                continue
+            shipped = json_object(file.read_text()).get("jobs")
+            shipped = shipped if isinstance(shipped, dict) else {}
+            named = {job: limits for job, limits in jobs.items()
+                     if job in shipped}
+            if named:
+                entries.append({"path": path, "jobs": named})
+        return entries
+
+    def to_releases(self, chooser):
         """Step 2: .vendored/install all with no override, as the update job
         runs it (without --pr). The commits it made."""
         commits = []
         self.say("run .vendored/install all (as the update job does, without "
                  "--pr)")
-        base = self.git("rev-parse", "HEAD").strip()
+        base = self.head()
         self.install(["all"], what=".vendored/install all failed")
         commits.append((base, self.commit("upgrade-check: install all")))
         if self.baseline_vendored < HANDOVER_FROM:
             self.say(KNOWN_PATHS_NOTE.format(
                 version=format_version(self.baseline_vendored)))
-            newest = self.expected("git-vendored")
+            newest = self.expected("git-vendored", chooser)
             if self.installed_version("git-vendored") != newest:
                 self.say("install git-vendored once more by name, as a "
                          "repository on a version without the handover does")
-                base = self.git("rev-parse", "HEAD").strip()
-                self.install([install_target(self.ctx.sources["git-vendored"])],
+                base = self.head()
+                self.install([self.target("git-vendored")],
                              what="installing git-vendored by name failed")
                 commits.append((base, self.commit(
                     "upgrade-check: install git-vendored")))
         return [(base, sha) for base, sha in commits if sha]
+
+    def follow(self, commits, overrides=None):
+        """Follow each tool whose installed registry now names a package the
+        baseline did not: from then on its versions come from that package's
+        series, and the next update (one more .vendored/install all, as the
+        update job runs it) moves it there. The commits, with that one's."""
+        for tool in TOOLS:
+            package = json_object(self.manifest(tool, "registry")).get(PACKAGE)
+            if not self.installed(tool) or not isinstance(package, str) \
+                    or not package or package == self.packages[tool]:
+                continue
+            self.packages[tool] = package
+            self.followed[tool] = package
+            self.say(f"{tool} now follows {package}/… (its installed registry "
+                     f"names the package {package}): run .vendored/install "
+                     "all again, as its next update does")
+            base = self.head()
+            self.install(["all"], what=".vendored/install all after the "
+                         f"registry of {tool} named a package failed",
+                         env=overrides)
+            sha = self.commit(f"upgrade-check: {tool} follows {package}/")
+            if sha:
+                commits = commits + [(base, sha)]
+        return commits
+
+    def hold_workflows(self, commits, maker):
+        """After an update, the committed workflows must match the config
+        (git-cicd verify) without the check regenerating them. When a shipped
+        job the config includes changed in the update and the git-vendored
+        that made it is older than REGENERATES, a mismatch is a known result:
+        say so, regenerate and commit (on the update's commit range, as a
+        repository would on its install branch). maker None is git-vendored
+        at the commit under test, always held to the strict rule."""
+        if not commits or not self.installed("git-cicd"):
+            return commits
+        config = json_object(self.file_at(
+            "HEAD", ".vendored/configs/git-cicd.json"))
+        included = [entry.get("path") for entry in config.get("include", [])
+                    if isinstance(entry, dict)] \
+            if isinstance(config.get("include"), list) else []
+        base, head = commits[0][0], commits[-1][1]
+        changed = [path for path in self.git("diff", "--name-only", base,
+                                             head).split()
+                   if path in included]
+        if not changed:
+            return commits
+        cicd = self.python(self.tool_path("git-cicd"))
+        code, output = self.run("git-cicd", cicd + ["verify"], check=False)
+        if code == 0:
+            self.say("the committed workflows match the config, with the "
+                     "changed shipped jobs of " + ", ".join(changed)
+                     + " (git-cicd verify; not regenerated by the check)")
+            return commits
+        versions = "; ".join(self.vendor_change(path, base, head)
+                             for path in changed)
+        if maker is None or maker >= REGENERATES:
+            who = "git-vendored at the commit under test" if maker is None \
+                else f"git-vendored {format_version(maker)}"
+            raise StepFailed(self.step, "git-vendored",
+                             "the committed workflows do not match the config "
+                             f"after the update made by {who}, which "
+                             "regenerates them (git-vendored "
+                             f"{format_version(REGENERATES)} or later): "
+                             f"{versions}", cicd + ["verify"], output)
+        known = (f"git-vendored {format_version(maker)} made the update and "
+                 "does not regenerate the workflows (older than "
+                 f"{format_version(REGENERATES)}), so the shipped jobs that "
+                 f"changed ({versions}) leave them not matching the config")
+        self.known.append(known)
+        self.say(f"known result: {known}; the check regenerates and commits")
+        self.run("git-cicd", cicd + ["generate"], what="git-cicd generate failed")
+        self.git("add", "-A")
+        self.git("commit", "--quiet", "--no-verify", "-m",
+                 "upgrade-check: regenerate the workflows")
+        return commits[:-1] + [(commits[-1][0], self.head())]
+
+    def vendor_change(self, path, base, head):
+        """'<vendor> <old> → <new> (<path>)' for a shipped file of a vendor."""
+        vendor = Path(path).parts[2]
+        manifest = f".vendored/manifests/{vendor}.version"
+        old = self.file_at(base, manifest) or "none"
+        new = self.file_at(head, manifest) or "none"
+        return f"{vendor} {old} → {new} ({path})"
 
     def to_commit_under_test(self):
         """Step 3: the caller's tool at the commit under test, installed
@@ -797,8 +1077,8 @@ class Baseline:
         if not self.installed(tool):
             self.say(f"{tool} is not in this baseline: add it first, "
                      "installing its release by name")
-            base = self.git("rev-parse", "HEAD").strip()
-            self.install([install_target(source)],
+            base = self.head()
+            self.install([self.target(tool)],
                          what=f"installing {tool} failed")
             commits.append((base, self.commit(f"upgrade-check: install {tool}")))
         probe = self.home / "commit-under-test"
@@ -839,20 +1119,24 @@ class Baseline:
 
     # the proofs
 
-    def expected(self, tool):
-        """The release a repository's update installs: the newest version
-        tag that no defect or eol label in the source's git-deps.labels.json
-        rules out, read by the check itself (never asked of a tool in the
-        scratch repository)."""
-        return self.ctx.tags.released(tool, self.step)
+    def expected(self, tool, installer):
+        """The version a repository's update reaches, by the git-vendored
+        installer that made it: the newest release of the tool's series no
+        defect or eol label rules out (in the source's git-deps.labels.json,
+        read by the check itself, never asked of a tool in the scratch
+        repository) when the installer reads labels (READS_LABELS; None is
+        git-vendored at the commit under test), else the newest tag."""
+        return self.ctx.tags.expected(tool, self.step, self.packages[tool],
+                                      reads_labels(installer))
 
-    def prove(self, commits, overrides=None):
+    def prove(self, commits, overrides=None, chooser=None, maker=None):
         overrides = overrides or {}
-        self.prove_versions(overrides)
+        old_forms = self.prove_versions(overrides, chooser, maker)
+        commits = self.rerecord(commits, old_forms, overrides)
         self.prove_vendor_check(commits)
         self.prove_git_cicd(commits)
         self.prove_git_semver(commits)
-        self.prove_git_host(overrides)
+        self.prove_git_host(overrides, maker)
         self.say("run .vendored/install all again: it changes nothing")
         self.install(["all"], what="a second .vendored/install all failed",
                      env=overrides)
@@ -863,11 +1147,20 @@ class Baseline:
                              + ["all"], self.status())
         self.say("git status is clean")
 
-    def prove_versions(self, overrides):
+    def prove_versions(self, overrides, chooser, maker):
         """Every installed tool at the expected version; one failure naming
-        each tool left behind."""
+        each tool left behind. git-vendored's version is chosen by the
+        git-vendored installed before the step, the others' by the one that
+        made the update; the expectation and the reason are printed."""
+        parts = [("the other tools", "updated", maker)]
+        if not (overrides and self.ctx.tool == "git-vendored"):
+            parts.insert(0, ("git-vendored", "chosen", chooser))
+        self.say("expect " + "; ".join(
+            f"{what} at {expectation(installer)}, {how} by "
+            f"{installer_name(installer)}" for what, how, installer in parts))
         expected = []
         behind = []
+        old_forms = []
         for tool in TOOLS:
             if not self.installed(tool):
                 continue
@@ -880,9 +1173,42 @@ class Baseline:
                                    f"{self.ctx.sha}", f"{tool}.commit",
                                    commit or "(no .commit file)"))
                 continue
-            want = self.expected(tool)
-            have = self.installed_version(tool)
-            expected.append(f"{tool} {format_version(want)}")
+            installer = chooser if tool == "git-vendored" else maker
+            want = self.expected(tool, installer)
+            text = self.manifest(tool, "version") or ""
+            have = parse_version(text)
+            package = self.packages[tool]
+            tagged = recorded_tag(text)
+            if tagged and not keeps_series_apart(installer):
+                own = package or tool
+                form = f"{own}/v{format_version(want)}"
+                why = (f"{installer_name(installer)} made the update and does "
+                       "not keep a repository's root tag series apart from a "
+                       "package's (older than "
+                       f"{format_version(KEEPS_SERIES_APART)}): it records the "
+                       "tag it chooses as the version")
+                if tagged[0] != own:
+                    behind.append((tool, f"{tool} is at {text}, a tag of "
+                                   f"another package ({tagged[0]}) of its "
+                                   f"source, not {form} (or "
+                                   f"{format_version(want)}): {why}, and took "
+                                   f"{text} for {tool}'s newest",
+                                   f"{tool}.version", text))
+                    continue
+                self.say(f"expect {tool} recorded as {form}, not "
+                         f"{format_version(want)}: {why}")
+                have = tagged[1]
+                if have == want:
+                    note = (f"{tool} recorded as {text}, the old "
+                            f"installer's form of {format_version(want)} "
+                            f"({installer_name(installer)})")
+                    old_forms.append((tool, want))
+                    self.old_forms.append(note)
+            expected.append(f"{tool} {format_version(want)}"
+                            + (f" ({package}/)" if package else "")
+                            + (f" (recorded {text}, the old installer's form "
+                               f"of {format_version(want)})"
+                               if (tool, want) in old_forms else ""))
             if have != want:
                 behind.append((tool, f"{tool} is at "
                                f"{self.manifest(tool, 'version')}, not the "
@@ -898,6 +1224,46 @@ class Baseline:
                            for _, _, name, _ in behind],
                 "\n".join(f"{name}: {text}" for _, _, name, text in behind))
         self.say("every tool is at the expected version: " + ", ".join(expected))
+        return old_forms
+
+    def rerecord(self, commits, old_forms, overrides):
+        """Once a git-vendored that keeps the series apart is installed, its
+        next update records the bare version of each tool an old installer
+        recorded as a package's tag: run .vendored/install all, as that
+        update does, and prove the bare version is recorded. The commits,
+        with that one's."""
+        now = self.installed_version("git-vendored")
+        if not old_forms or not keeps_series_apart(now):
+            return commits
+        named = ", ".join(f"{tool} {self.manifest(tool, 'version')} → "
+                          f"{format_version(want)}" for tool, want in old_forms)
+        self.say(f"{installer_name(now)} is installed and keeps "
+                 "the series apart: its next update records the bare "
+                 f"version ({named}): run .vendored/install all, as that "
+                 "update does")
+        base = self.head()
+        self.install(["all"], what=".vendored/install all after an old "
+                     "installer's form failed", env=overrides)
+        sha = self.commit("upgrade-check: install all (bare versions)")
+        if sha:
+            commits = commits + [(base, sha)]
+        wrong = [(tool, self.manifest(tool, "version") or "")
+                 for tool, want in old_forms
+                 if self.manifest(tool, "version") != format_version(want)]
+        if wrong:
+            raise StepFailed(
+                self.step, ", ".join(tool for tool, _ in wrong),
+                f"after an update made by {installer_name(now)} "
+                "(which keeps the series apart), "
+                + "; ".join(f"{tool} is recorded as {text}" for tool, text
+                            in wrong)
+                + ", not the bare version",
+                ["cat"] + [f".vendored/manifests/{tool}.version"
+                           for tool, _ in wrong],
+                "\n".join(f"{tool}.version: {text}" for tool, text in wrong))
+        self.say("the bare version is recorded: " + ", ".join(
+            f"{tool} {format_version(want)}" for tool, want in old_forms))
+        return commits
 
     def install_branch(self, base, sha):
         """The branch .vendored/install --pr would have pushed the commit on:
@@ -978,7 +1344,7 @@ class Baseline:
             "--source-branch", branch, "--target-branch", "main"],
             what="git-semver check-bump failed")
 
-    def prove_git_host(self, overrides):
+    def prove_git_host(self, overrides, maker=None):
         """git-host runs (--version exits 0; a version it prints is the
         expected one unless it is the tool at the commit under test) and its
         check, over a policy covering
@@ -1001,7 +1367,7 @@ class Baseline:
                      "not a version (the installed version is proven by its "
                      "manifest above)")
         elif not (overrides and self.ctx.tool == "git-host"):
-            want = self.expected("git-host")
+            want = self.expected("git-host", maker)
             if parse_version(version) != want:
                 raise StepFailed(self.step, "git-host", "git-host --version "
                                  f"printed {printed.strip()!r}, not the "
@@ -1034,13 +1400,40 @@ class Baseline:
                  f"{', '.join(stating) or 'none installed'}")
 
 
+def reads_labels(installer):
+    """Whether an update the git-vendored installer made reads labels
+    (None: git-vendored at the commit under test)."""
+    return installer is None or installer >= READS_LABELS
+
+
+def keeps_series_apart(installer):
+    """Whether an update the git-vendored installer made keeps a
+    repository's root tag series apart from a package's (None: git-vendored
+    at the commit under test, or a version that is no release)."""
+    return installer is None or installer >= KEEPS_SERIES_APART
+
+
+def installer_name(installer):
+    return "git-vendored at the commit under test" if installer is None \
+        else f"git-vendored {format_version(installer)}"
+
+
+def expectation(installer):
+    """What an update is expected to reach, and why."""
+    if reads_labels(installer):
+        return "the newest release no label rules out (it reads labels)"
+    return ("the newest tag (it does not read labels: older than "
+            f"{format_version(READS_LABELS)})")
+
+
 # ── The run ─────────────────────────────────────────────────────────────────
 
 class Context:
     """What every baseline of one run shares."""
 
-    def __init__(self, sources, environ, out, scratch, caller):
+    def __init__(self, sources, environ, out, scratch, caller, packages=None):
         self.sources = sources
+        self.packages = packages or {}
         self.environ = environ
         self.out = out
         self.scratch = scratch
@@ -1094,7 +1487,7 @@ def main(argv=None, environ=None):
 def run(args, environ, out):
     path = args.baselines or environ.get(BASELINES_ENV) or \
         str(default_baselines_path())
-    sources, baselines = load_baselines(path)
+    sources, baselines, packages = load_baselines(path)
     if args.baseline is not None:
         if args.baseline not in baselines:
             raise UsageError(f"unknown baseline {args.baseline!r} (known: "
@@ -1108,7 +1501,7 @@ def run(args, environ, out):
                          "outside it")
     scratch = Path(tempfile.mkdtemp(prefix="upgrade-check-"))
     try:
-        ctx = Context(sources, environ, out, scratch, caller)
+        ctx = Context(sources, environ, out, scratch, caller, packages)
         git_env = scratch_env(environ, scratch)
         tool, origin = caller_tool(caller, sources, git_env)
         if tool:
@@ -1124,31 +1517,53 @@ def run(args, environ, out):
         results = {}
         for name, requests in baselines.items():
             baseline = Baseline(name, requests, ctx)
+            failure = None
             try:
                 baseline.check()
-                results[name] = None
-            except StepFailed as failure:
-                results[name] = failure
+            except StepFailed as exc:
+                failure = exc
                 report_failure(out, name, failure)
             finally:
                 shutil.rmtree(baseline.home, ignore_errors=True)
+            results[name] = (failure, baseline)
     finally:
         shutil.rmtree(scratch, ignore_errors=True)
     out.line("")
-    for name, failure in results.items():
-        if failure is None:
-            out.line(f"baseline {name}: passed")
-        else:
-            kind = "could not be checked" if failure.unchecked else "failed"
-            out.line(f"baseline {name}: {kind} at step \"{failure.step}\", "
-                     f"tool {failure.tool}")
-    failed = [name for name, failure in results.items() if failure]
+    for name, (failure, baseline) in results.items():
+        out.line(result_line(name, failure, baseline))
+    failed = [name for name, (failure, _) in results.items()
+              if failure and not failure.stated]
+    stated = [name for name, (failure, _) in results.items()
+              if failure and failure.stated]
     if failed:
         out.line(f"upgrade-check: {len(failed)} of {len(results)} baselines "
                  "did not pass")
         return 1
+    if stated:
+        out.line(f"upgrade-check: no baseline failed ({len(results)}; "
+                 f"{len(stated)} could not be checked for the stated reason)")
+        return 0
     out.line(f"upgrade-check: every baseline passed ({len(results)})")
     return 0
+
+
+def result_line(name, failure, baseline):
+    """A baseline's result: passed (with what it followed and its known
+    results), failed (with the step and tool) or could not be checked (with
+    the reason)."""
+    if failure is None:
+        notes = [f"{tool} now follows {package}/…"
+                 for tool, package in baseline.followed.items()]
+        notes += baseline.old_forms
+        notes += [f"known result: {known}" for known in baseline.known]
+        return f"baseline {name}: passed" + (
+            f" ({'; '.join(notes)})" if notes else "")
+    if failure.stated:
+        return (f"baseline {name}: could not be checked: {failure.message} "
+                f"(step \"{failure.step}\", tool {failure.tool})")
+    kind = "could not be checked" if failure.unchecked else "failed"
+    return (f"baseline {name}: {kind} at step \"{failure.step}\", "
+            f"tool {failure.tool}")
 
 
 if __name__ == "__main__":
