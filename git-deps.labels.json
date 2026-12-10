@@ -18,6 +18,14 @@
         "commit": "ea4b453aa6767e7323c25f6945e223c4fe225e1b",
         "fixed_in": "0.0.34"
       }
+    ],
+    "v0.4.0": [
+      {
+        "name": "defect",
+        "reason": "the vendor check rejects an ordinary pull request that changes a repository-owned registry field (automerge, private, dependency_mode); an update that changes a shipped jobs file leaves git-cicd's generated workflows stale",
+        "date": "2026-12-10",
+        "commit": "9360a9d54ff5182fe8a443e3f4bd3d1e7ab27bf7"
+      }
     ]
   }
 }
