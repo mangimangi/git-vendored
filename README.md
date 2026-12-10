@@ -365,6 +365,8 @@ On every install, add or update, the registry is that of the installed version:
 
 The repository's own `.vendored/configs/<vendor>.json` is never overwritten: its keys keep their values (a key `install.sh` adds is kept). If the installed version ships no registry at all, the existing one is kept unchanged. So when a vendor changes which files it allows (git-cicd v0.0.4 allows `.github/workflows/git-cicd-*.yml` where v0.0.2 allowed `.github/workflows/git-cicd.yml`), `.vendored/check` uses the new rules as soon as the install is merged.
 
+The repository changes its own fields by editing the `.registry` file in an ordinary pull request (for example to set `"automerge": true`): `.vendored/check` allows a change to `private`, `automerge` or `dependency_mode`, and rejects one to any vendor-owned field, naming the file and the fields (see [Protection Rules](#protection-rules)).
+
 ### Dependencies (`deps.json`)
 
 A vendor repo may include a `deps.json` at its root to declare dependencies on other vendors. When a consumer installs the vendor with `--deps=install`, missing dependencies are automatically installed.
@@ -404,7 +406,8 @@ Dependency modes (`--deps`):
 
 `.vendored/check` runs on every PR via `check-vendor.yml`:
 
-- Files listed in `.vendored/manifests/<vendor>.files` cannot be modified, nor the vendor's own `.files`, `.version`, `.commit`, `.registry`, `.deps`, `.post-installed` (and `.schema`) manifests
+- Files listed in `.vendored/manifests/<vendor>.files` cannot be modified, nor the vendor's own `.files`, `.version`, `.commit`, `.deps`, `.post-installed` (and `.schema`) manifests
+- The vendor's `.registry` may change only in its repository-owned fields (`private`, `automerge`, `dependency_mode`). A change to a vendor-owned field (`repo`, `package`, `install_branch`, `protected`, `allowed`, `dogfood`, `support`, the installer's one definition), to a field in neither set (unknown means protected), a registry that is not valid JSON, or one deleted while the vendor stays installed is a violation; the message names the file and the fields. A `.registry` new on the branch is a violation too
 - Exception: files matching `allowed` patterns in config can be edited
 - Exception: PRs from branches matching `install_branch` prefix bypass checks for that vendor
 - `allowed` and `install_branch` are read from the vendor's registry at the base branch (the registry on the branch only for a vendor new on it), so a pull request cannot widen the exemptions it is checked against; `.vendored/install --pr` names an update's branch from the registry as it was before the update
