@@ -392,14 +392,6 @@ class TestInstallFailure:
             install(monkeypatch, "tool", "--post-install-only")
         assert exc.value.code == 1
 
-    def test_a_program_that_cannot_run_is_a_failure(
-            self, vendor_repo, adopter, monkeypatch, capsys):
-        with_git_cicd(adopter)
-        (adopter / inst.GIT_CICD_PROGRAM).chmod(0o644)
-        assert inst.regenerate_workflows()
-        assert "::error::The workflows could not be regenerated" in \
-            capsys.readouterr().err
-
 
 # ── removal ───────────────────────────────────────────────────────────────
 
@@ -476,3 +468,45 @@ class TestRemove:
             remove(monkeypatch, "tool", "--force")
         assert exc.value.code == 1
         assert not (adopter / ".vendored/pkg/tool/tool.sh").exists()
+
+
+# ── the shared helper, in each script's copy ──────────────────────────────
+
+@pytest.mark.parametrize("module", [inst, rem], ids=["install", "remove"])
+class TestRegenerateWorkflows:
+    def test_without_git_cicd_nothing(self, module, adopter, tmp_path,
+                                      capsys):
+        assert module.regenerate_workflows() is None
+        assert calls(tmp_path) == []
+        assert capsys.readouterr().out == ""
+
+    def test_the_test_switch(self, module, adopter, monkeypatch, tmp_path,
+                             capsys):
+        with_git_cicd(adopter)
+        monkeypatch.setenv(module.NO_REGENERATE_ENV, "yes")
+        assert module.regenerate_workflows() is None
+        assert calls(tmp_path) == []
+        assert "not run (GIT_VENDORED_NO_REGENERATE is set, for a test)" in \
+            capsys.readouterr().out
+
+    def test_no_change(self, module, adopter, monkeypatch, tmp_path, capsys):
+        with_git_cicd(adopter)
+        monkeypatch.setenv("FAKE_CICD_MODE", "same")
+        assert module.regenerate_workflows() is None
+        assert calls(tmp_path) == [f"{adopter}|generate"]
+        assert "git-cicd generate: no workflow changed" in \
+            capsys.readouterr().out
+
+    def test_a_failure_without_output(self, module, adopter, monkeypatch,
+                                      capsys):
+        with_git_cicd(adopter)
+        monkeypatch.setenv("FAKE_CICD_MODE", "silent")
+        assert module.regenerate_workflows() == "exit 3"
+        assert "generate failed: exit 3" in capsys.readouterr().err
+
+    def test_a_program_that_cannot_run(self, module, adopter, capsys):
+        with_git_cicd(adopter)
+        (adopter / module.GIT_CICD_PROGRAM).chmod(0o644)
+        assert "Permission denied" in module.regenerate_workflows()
+        assert "::error::The workflows could not be regenerated" in \
+            capsys.readouterr().err

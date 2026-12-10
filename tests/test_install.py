@@ -3475,7 +3475,7 @@ class TestMainCLIPaths:
         make_config({"vendors": {"tool": SAMPLE_VENDOR}})
         with patch("sys.argv", ["install", "all", "--pr"]):
             inst.main()
-        mock_pr.assert_called_once_with([r])
+        mock_pr.assert_called_once_with([r], regen_failure=None)
 
     @patch("vendored_install.install_existing_vendor")
     def test_main_merges_legacy_project_config(self, mock_update, tmp_repo,
@@ -4616,7 +4616,7 @@ class TestRequireWriteTokenInCI:
         with patch("sys.argv", argv):
             inst.main()
         mock_install.assert_called_once()
-        mock_pr.assert_called_once_with([result])
+        mock_pr.assert_called_once_with([result], regen_failure=None)
 
     @patch("vendored_install.install_existing_vendor")
     @patch("vendored_install.output_result")

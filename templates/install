@@ -3040,7 +3040,7 @@ def run(args, parser):
             skipped += [f"{name}: could not be read ({reason})"
                         for name, reason in unreadable]
             if args.pr and results:
-                create_pull_request(results, skipped, regen_failure)
+                create_pull_request(results, skipped, regen_failure=regen_failure)
             for e in refused:
                 print(f"::error::{e.vendor_name} {e.version} was refused: a "
                       "label rules it out (see above); it was not installed")

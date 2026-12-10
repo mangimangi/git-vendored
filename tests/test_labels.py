@@ -548,7 +548,7 @@ class TestAll:
         self._two(vendor_repo, monkeypatch)
         prs = []
         monkeypatch.setattr(inst, "create_pull_request",
-                            lambda *a: prs.append(a))
+                            lambda *a, **k: prs.append(a))
         with pytest.raises(SystemExit):
             _main(monkeypatch, "all", "--version", "1.1.0", "--pr")
         ((results, skipped),) = prs
