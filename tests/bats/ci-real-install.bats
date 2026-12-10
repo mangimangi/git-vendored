@@ -4,8 +4,8 @@
 # reaches the network, nothing is installed). Checks the commands and pins,
 # the anonymous and token runs, the copied extraheader, cleanup of the
 # scratch, failures, that a sentinel token never reaches the output, and the
-# seven cases (install, labelled, override, remove (with --pr), upgrade,
-# first, unreadable), the two regenerate cases (regenerate,
+# eight cases (install, labelled, override, remove (with --pr), registry,
+# upgrade, first, unreadable), the two regenerate cases (regenerate,
 # regenerate-control) and the four package cases (package,
 # package-labelled, package-override, package-bare) with their failures.
 
@@ -278,6 +278,9 @@ CICD
         echo x > .vendored/pkg/git-semver/git-semver
         echo "${STUB_WRITE_VERSION:-$version}" > .vendored/manifests/git-semver.version
         echo "sha-$version" > .vendored/manifests/git-semver.commit
+        [ -n "${STUB_NO_REGISTRY:-}" ] || \
+            echo '{"repo": "mangimangi/git-semver", "allowed": ["a"]}' \
+            > .vendored/manifests/git-semver.registry
         printf '%s\n' .vendored/pkg/git-semver/git-semver ${STUB_EXTRA_FILE:-} \
             > .vendored/manifests/git-semver.files
         ;;
@@ -298,6 +301,16 @@ CICD
         echo "check branch=$CICD_SOURCE_BRANCH head=$GITHUB_HEAD_REF" >> "$STUB_LOG"
         if [ "$CICD_SOURCE_BRANCH" = chore/not-a-removal ]; then
             exit "${STUB_OTHER_BRANCH_STATUS:-1}"
+        fi
+        if [ "$CICD_SOURCE_BRANCH" = owner/set-automerge ]; then
+            grep -q '"automerge": true' .vendored/manifests/git-semver.registry || exit 9
+            exit "${STUB_AUTOMERGE_STATUS:-0}"
+        fi
+        if [ "$CICD_SOURCE_BRANCH" = owner/widen-allowed ]; then
+            grep -q 'widened/\*\*' .vendored/manifests/git-semver.registry || exit 9
+            [ -n "${STUB_WIDEN_UNNAMED:-}" ] || \
+                echo ".vendored/manifests/git-semver.registry changes vendor-owned field: allowed"
+            exit "${STUB_WIDEN_STATUS:-1}"
         fi
         exit "${STUB_CHECK_STATUS:-0}"
         ;;
@@ -352,11 +365,11 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     logged "python3 [.vendored/check] [--base] [install-commit-sha]"
     logged "check branch=chore/install-git-semver head=chore/install-git-semver"
     logged "git init -q ."
-    [ "$(count 'python3 [.vendored/install]')" -eq 31 ]
+    [ "$(count 'python3 [.vendored/install]')" -eq 32 ]
     ! logged "gh_token=$SENTINEL"
-    [ "$(count 'gh_token=<unset> others=')" -eq 55 ]
-    [ "$(count 'commit -q -m')" -eq 38 ]
-    [ "$(count 'install.sh [7.8.9]')" -eq 8 ]
+    [ "$(count 'gh_token=<unset> others=')" -eq 60 ]
+    [ "$(count 'commit -q -m')" -eq 42 ]
+    [ "$(count 'install.sh [7.8.9]')" -eq 9 ]
     no_scratch_left
 }
 
@@ -369,10 +382,10 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     [[ "$output" != *"anonymous run only"* ]]
     [[ "$output" != *"$SENTINEL"* ]]
     [[ "$output" != *outer* ]]
-    [ "$(count 'gh_token=<unset> others=')" -eq 55 ]
-    [ "$(count "gh_token=$SENTINEL others=")" -eq 55 ]
+    [ "$(count 'gh_token=<unset> others=')" -eq 60 ]
+    [ "$(count "gh_token=$SENTINEL others=")" -eq 60 ]
     ! logged "others=outer"
-    [ "$(count 'install.sh [7.8.9]')" -eq 16 ]
+    [ "$(count 'install.sh [7.8.9]')" -eq 18 ]
     no_scratch_left
 }
 
@@ -380,14 +393,14 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     run_step CICD_WRITE_TOKEN=
     [ "$status" -eq 0 ]
     [[ "$output" == *"anonymous run only"* ]]
-    [ "$(count 'install.sh [7.8.9]')" -eq 8 ]
+    [ "$(count 'install.sh [7.8.9]')" -eq 9 ]
 }
 
 @test "the checkout's extraheader is copied into the scratch, its value never printed" {
     run_step CICD_WRITE_TOKEN="$SENTINEL"
     [ "$status" -eq 0 ]
     logged "git -C $WORK get-regexp"
-    [ "$(wc -l < "$STUB_GIT_CONFIG")" -eq 26 ]
+    [ "$(wc -l < "$STUB_GIT_CONFIG")" -eq 28 ]
     while IFS=$'\t' read -r dir key value; do
         [[ "$dir" == "$WORK/.real-install."* ]]
         [ "$key" = "http.https://github.com/.extraheader" ]
@@ -685,6 +698,43 @@ no_scratch_left() { ! ls -d "$WORK"/.real-install.* >/dev/null 2>&1; }
     run_step STUB_OTHER_BRANCH_STATUS=0
     [ "$status" -eq 1 ]
     [[ "$output" == *"the removal of git-semver passed the vendor check on another branch"* ]]
+}
+
+# ── a repository-owned registry field (gv-8c5a) ───────────────────────────
+
+@test "registry: automerge set passes the check on its branch, allowed widened fails it" {
+    run_step
+    [ "$status" -eq 0 ]
+    logged "git checkout -q -b owner/set-automerge"
+    logged "check branch=owner/set-automerge head=owner/set-automerge"
+    logged "git checkout -q -b owner/widen-allowed"
+    logged "check branch=owner/widen-allowed head=owner/widen-allowed"
+    [[ "$output" == *"git-semver's registry: automerge may change on an ordinary branch, allowed may not"* ]]
+    [[ "$output" == *"anonymous run, case registry, passed"* ]]
+}
+
+@test "registry: no .registry after the install fails the step" {
+    run_step STUB_NO_REGISTRY=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"git-semver has no .registry after its install"* ]]
+}
+
+@test "registry: the check failing on automerge fails the step" {
+    run_step STUB_AUTOMERGE_STATUS=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"setting automerge in git-semver's registry failed the vendor check"* ]]
+}
+
+@test "registry: the check passing on a widened allowed fails the step" {
+    run_step STUB_WIDEN_STATUS=0
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"widening allowed in git-semver's registry passed the vendor check"* ]]
+}
+
+@test "registry: a violation that does not name allowed fails the step" {
+    run_step STUB_WIDEN_UNNAMED=1
+    [ "$status" -eq 1 ]
+    [[ "$output" == *"expected in the output: .vendored/manifests/git-semver.registry changes vendor-owned field: allowed"* ]]
 }
 
 # ── from an installed release (gv-27ec) ───────────────────────────────────

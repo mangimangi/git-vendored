@@ -1503,3 +1503,255 @@ class TestRemovalWithPostInstalled:
                     ".vendored/manifests/tool.post-installed").exists()
         assert _run_main(monkeypatch, "--base", "main") == 0
         assert "No vendor file violations detected." in capsys.readouterr().out
+
+
+# ── Tests: repository-owned registry fields may change (gv-8c5a) ──────────
+
+CHECK_SCRIPT = ROOT / "templates" / "check"
+INSTALL_SCRIPT = ROOT / "templates" / "install"
+REGISTRY_PATH = ".vendored/manifests/tool.registry"
+REGISTRY_NOTE = f"{REGISTRY_PATH} changes vendor-owned field"
+
+
+@pytest.fixture
+def check_repo(registered_tool):
+    """registered_tool with this commit's check and installer installed as
+    .vendored/check and .vendored/install on main (the branch feature
+    checked out again), so the check runs as a command, as in a consumer."""
+    import shutil
+    _git(registered_tool, "checkout", "-q", "main")
+    shutil.copy(CHECK_SCRIPT, registered_tool / ".vendored/check")
+    shutil.copy(INSTALL_SCRIPT, registered_tool / ".vendored/install")
+    _git(registered_tool, "add", "-A")
+    _git(registered_tool, "commit", "-q", "-m", "install the check")
+    _git(registered_tool, "checkout", "-q", "-B", "feature")
+    return registered_tool
+
+
+def _run_check(repo, branch="feature", *args):
+    """`.vendored/check --base main` as a command, on <branch> as git-cicd
+    names it. Returns (exit code, stdout)."""
+    import subprocess
+    env = dict(os.environ, CICD_SOURCE_BRANCH=branch, GITHUB_HEAD_REF=branch)
+    env.pop("GITHUB_BASE_REF", None)
+    result = subprocess.run(
+        [sys.executable, ".vendored/check", "--base", "main", *args],
+        cwd=str(repo), env=env, capture_output=True, text=True)
+    return result.returncode, result.stdout
+
+
+def _commit_registry(repo, registry, message="edit the registry"):
+    _write(repo, REGISTRY_PATH, json.dumps(registry))
+    _git(repo, "commit", "-q", "-am", message)
+
+
+class TestRepositoryOwnedRegistryFields:
+    def test_reproduced_before_the_fix(self, check_repo):
+        """The reported case: an owner's branch flips automerge."""
+        _commit_registry(check_repo, dict(TOOL_REGISTRY, automerge=True),
+                         "set automerge")
+        code, out = _run_check(check_repo, "owner/set-automerge")
+        assert code == 0, out
+        assert "No vendor file violations detected." in out
+
+    @pytest.mark.parametrize("field,value", [
+        ("automerge", True), ("private", True), ("dependency_mode", "warn")])
+    def test_repository_owned_field_alone_is_clean(
+            self, check_repo, field, value):
+        _commit_registry(check_repo, dict(TOOL_REGISTRY, **{field: value}))
+        code, out = _run_check(check_repo)
+        assert code == 0, out
+        assert "No vendor file violations detected." in out
+
+    def test_repository_owned_field_removed_is_clean(self, check_repo):
+        _git(check_repo, "checkout", "-q", "main")
+        _commit_registry(check_repo, dict(TOOL_REGISTRY, automerge=True))
+        _git(check_repo, "checkout", "-q", "-B", "feature")
+        _commit_registry(check_repo, TOOL_REGISTRY, "drop automerge")
+        code, out = _run_check(check_repo)
+        assert code == 0, out
+
+    @pytest.mark.parametrize("field,value", [
+        ("allowed", [".vendored/pkg/tool/run"]),
+        ("install_branch", "feature"),
+        ("protected", [".vendored/pkg/**"]),
+        ("repo", "o/other"),
+        ("package", "p"),
+    ])
+    def test_vendor_owned_field_alone_is_a_violation(
+            self, check_repo, field, value):
+        _commit_registry(check_repo, dict(TOOL_REGISTRY, **{field: value}))
+        code, out = _run_check(check_repo)
+        assert code == 1, out
+        assert f"  tool:\n    - {REGISTRY_PATH}\n" in out
+        assert f"{REGISTRY_NOTE}: {field}\n" in out
+        assert ("Outside an install only the repository's own registry "
+                "fields (automerge, dependency_mode, private) may change."
+                in out)
+
+    def test_vendor_owned_field_removed_is_a_violation(self, check_repo):
+        registry = dict(TOOL_REGISTRY)
+        del registry["allowed"]
+        _commit_registry(check_repo, registry)
+        code, out = _run_check(check_repo)
+        assert code == 1, out
+        assert f"{REGISTRY_NOTE}: allowed\n" in out
+
+    def test_automerge_with_allowed_names_allowed_only(self, check_repo):
+        _commit_registry(check_repo, dict(
+            TOOL_REGISTRY, automerge=True,
+            allowed=[".vendored/pkg/tool/run"]))
+        code, out = _run_check(check_repo)
+        assert code == 1, out
+        assert f"{REGISTRY_NOTE}: allowed\n" in out
+        assert "automerge (" not in out and ": automerge" not in out
+
+    def test_several_vendor_owned_fields_are_all_named(self, check_repo):
+        _commit_registry(check_repo, dict(
+            TOOL_REGISTRY, repo="o/x", install_branch="feature"))
+        code, out = _run_check(check_repo)
+        assert code == 1, out
+        assert f"{REGISTRY_NOTE}s: install_branch, repo\n" in out
+
+    def test_unknown_field_is_a_violation(self, check_repo):
+        _commit_registry(check_repo, dict(TOOL_REGISTRY, mystery=1))
+        code, out = _run_check(check_repo)
+        assert code == 1, out
+        assert (f"{REGISTRY_NOTE}: mystery (unknown field, treated as "
+                "vendor-owned)\n") in out
+
+    @pytest.mark.parametrize("text", ['{"repo": ', '["o/tool"]'])
+    def test_registry_not_a_json_object_is_a_violation(self, check_repo, text):
+        _write(check_repo, REGISTRY_PATH, text)
+        _git(check_repo, "commit", "-q", "-am", "break the registry")
+        code, out = _run_check(check_repo)
+        assert code == 1, out
+        assert f"  tool:\n    - {REGISTRY_PATH}\n" in out
+        assert f"{REGISTRY_PATH} is not a valid JSON object\n" in out
+
+    def test_registry_deleted_while_installed_is_a_violation(self, check_repo):
+        _git(check_repo, "rm", "-q", REGISTRY_PATH)
+        _git(check_repo, "commit", "-q", "-m", "delete the registry")
+        code, out = _run_check(check_repo)
+        assert code == 1, out
+        assert f"    - {REGISTRY_PATH}\n" in out
+        assert (f"{REGISTRY_PATH} is deleted while tool stays installed\n"
+                in out)
+
+    def test_widening_allowed_and_editing_a_protected_file_reports_both(
+            self, check_repo):
+        _commit_registry(check_repo, dict(TOOL_REGISTRY, allowed=[
+            ".vendored/pkg/tool/settings.json", ".vendored/pkg/tool/run"]))
+        (check_repo / ".vendored/pkg/tool/run").write_text("v2\n")
+        _git(check_repo, "commit", "-q", "-am", "use it")
+        code, out = _run_check(check_repo)
+        assert code == 1, out
+        assert (f"  tool:\n    - {REGISTRY_PATH}\n"
+                "    - .vendored/pkg/tool/run\n") in out
+        assert f"{REGISTRY_NOTE}: allowed\n" in out
+
+    def test_automerge_does_not_excuse_a_protected_file(self, check_repo):
+        _commit_registry(check_repo, dict(TOOL_REGISTRY, automerge=True))
+        (check_repo / ".vendored/pkg/tool/run").write_text("v2\n")
+        _git(check_repo, "commit", "-q", "-am", "edit a vendor file")
+        code, out = _run_check(check_repo)
+        assert code == 1, out
+        assert "  tool:\n    - .vendored/pkg/tool/run\n" in out
+        assert REGISTRY_PATH not in out
+
+    @pytest.mark.parametrize("name", ["deps", "post-installed"])
+    def test_deps_and_post_installed_stay_protected(self, check_repo, name):
+        _write(check_repo, f".vendored/manifests/tool.{name}", "changed\n")
+        _git(check_repo, "commit", "-q", "-am", f"edit tool.{name}")
+        code, out = _run_check(check_repo)
+        assert code == 1, out
+        assert f"    - .vendored/manifests/tool.{name}\n" in out
+
+    def test_install_branch_rewriting_vendor_owned_fields_is_clean(
+            self, check_repo):
+        _git(check_repo, "checkout", "-q", "-b", "chore/install-tool-v2")
+        _commit_registry(check_repo, dict(
+            TOOL_REGISTRY, allowed=[], repo="o/moved", automerge=True))
+        code, out = _run_check(check_repo, "chore/install-tool-v2")
+        assert code == 0, out
+
+    def test_staged_repository_owned_change_is_clean(self, check_repo):
+        _write(check_repo, REGISTRY_PATH,
+               json.dumps(dict(TOOL_REGISTRY, automerge=True)))
+        _git(check_repo, "add", "-A")
+        code, out = _run_check(check_repo, "feature", "--staged")
+        assert code == 0, out
+
+    def test_staged_vendor_owned_change_is_a_violation(self, check_repo):
+        _write(check_repo, REGISTRY_PATH,
+               json.dumps(dict(TOOL_REGISTRY, repo="o/x")))
+        _git(check_repo, "add", "-A")
+        code, out = _run_check(check_repo, "feature", "--staged")
+        assert code == 1, out
+        assert f"{REGISTRY_NOTE}: repo\n" in out
+
+    def test_without_the_installer_the_check_fails_loudly(self, check_repo):
+        _git(check_repo, "rm", "-q", ".vendored/install")
+        _commit_registry(check_repo, dict(TOOL_REGISTRY, automerge=True),
+                         "drop the installer, set automerge")
+        code, out = _run_check(check_repo)
+        assert code == 1
+        assert "::error::cannot read the registry fields from the installer" \
+            in out
+
+
+class TestRegistryChangeInProcess:
+    """The same rules through the module (counted by coverage)."""
+
+    def test_repository_owned_change_is_clean(
+            self, registered_tool, monkeypatch, capsys):
+        _set_registry(registered_tool, automerge=True, private=True,
+                      dependency_mode="warn")
+        _git(registered_tool, "commit", "-q", "-am", "repository fields")
+        assert _run_main(monkeypatch, "--base", "main") == 0
+        assert "No vendor file violations detected." in capsys.readouterr().out
+
+    def test_vendor_owned_change_names_the_field(
+            self, registered_tool, monkeypatch, capsys):
+        _set_registry(registered_tool, automerge=True, support="x", odd=2)
+        _git(registered_tool, "commit", "-q", "-am", "vendor fields")
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        out = capsys.readouterr().out
+        assert (f"{REGISTRY_NOTE}s: odd (unknown field, treated as "
+                "vendor-owned), support\n") in out
+
+    def test_invalid_head_registry_still_registers_the_vendor(
+            self, registered_tool, monkeypatch, capsys):
+        _write(registered_tool, REGISTRY_PATH, "not json")
+        _git(registered_tool, "commit", "-q", "-am", "break it")
+        assert check.read_config()["vendors"]["tool"] == {}
+        assert _run_main(monkeypatch, "--base", "main") == 1
+        assert f"{REGISTRY_PATH} is not a valid JSON object\n" in \
+            capsys.readouterr().out
+
+    def test_invalid_base_registry_is_a_violation_when_changed(
+            self, registered_tool):
+        _git(registered_tool, "checkout", "-q", "main")
+        _write(registered_tool, REGISTRY_PATH, "not json")
+        _git(registered_tool, "commit", "-q", "-am", "broken at the base")
+        _git(registered_tool, "checkout", "-q", "-B", "feature")
+        _set_registry(registered_tool, automerge=True)
+        _git(registered_tool, "commit", "-q", "-am", "repair it")
+        assert check.registry_change("tool", "main", "HEAD") == (
+            f"{REGISTRY_PATH} is not a valid JSON object at the base")
+
+    def test_field_sets_are_the_installers(self, monkeypatch):
+        monkeypatch.setattr(check, "_FIELD_SETS", None)
+        vendor_owned, repo_owned = check.registry_field_sets()
+        assert vendor_owned == {"repo", "package", "install_branch",
+                                "protected", "allowed", "dogfood", "support"}
+        assert repo_owned == {"private", "automerge", "dependency_mode"}
+
+    def test_missing_installer_exits_1(self, monkeypatch, tmp_path, capsys):
+        monkeypatch.setattr(check, "_FIELD_SETS", None)
+        monkeypatch.setattr(check, "INSTALLER_PATH",
+                            str(tmp_path / "no-installer"))
+        with pytest.raises(SystemExit) as exc_info:
+            check.registry_field_sets()
+        assert exc_info.value.code == 1
+        assert "cannot read the registry fields" in capsys.readouterr().out

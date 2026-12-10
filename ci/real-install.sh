@@ -76,6 +76,14 @@
 #              starting branch with the write token, the checkout is back
 #              on the starting branch and clean, and the (fake) token is
 #              never printed.
+#   registry - a repository-owned registry field may change in an ordinary
+#              pull request (gv-8c5a): the candidate bootstrapped,
+#              $VENDOR_SPEC installed at $INSTALL_VERSION and committed; on
+#              branch owner/set-automerge a commit setting `"automerge":
+#              true` in its .registry passes `.vendored/check --base <install
+#              commit>` (run as on that branch); on owner/widen-allowed one
+#              adding a pattern to its `allowed` fails it, naming the
+#              registry and the field.
 #   upgrade  - the update job's path, from an installed release to this
 #              commit (gv-27ec). The newest released git-vendored (the
 #              highest v<X.Y.Z> tag of $GV_URL) is bootstrapped with its own
@@ -535,6 +543,47 @@ GH
     echo "real-install: .vendored/remove $VENDOR_NAME --pr pushed $branch to a scratch origin (one commit, the vendor check passes), proposed it into $start, back on $start"
 }
 
+# set_registry_field <vendor> <field> <python expression of the value, with
+# the field's current value as `old`>: rewrites the vendor's .registry.
+set_registry_field() {
+    python3 -c '
+import json, sys
+path = ".vendored/manifests/%s.registry" % sys.argv[1]
+registry = json.load(open(path))
+old = registry.get(sys.argv[2])
+registry[sys.argv[2]] = eval(sys.argv[3])
+open(path, "w").write(json.dumps(registry, indent=2) + "\n")
+' "$@"
+}
+
+case_registry() {
+    local base start log="$SCRATCH_LOG"
+    bootstrap
+    start="$(git symbolic-ref --short HEAD)"
+    python3 .vendored/install "$VENDOR_SPEC" --version "$INSTALL_VERSION" \
+        || fail "install of $VENDOR_SPEC $INSTALL_VERSION failed"
+    [ -f ".vendored/manifests/$VENDOR_NAME.registry" ] \
+        || fail "$VENDOR_NAME has no .registry after its install"
+    commit "install $VENDOR_NAME $INSTALL_VERSION"
+    base="$(git rev-parse HEAD)"
+    git checkout -q -b owner/set-automerge
+    set_registry_field "$VENDOR_NAME" automerge True
+    commit "set automerge"
+    CICD_SOURCE_BRANCH=owner/set-automerge GITHUB_HEAD_REF=owner/set-automerge \
+        run_logged "$log" python3 .vendored/check --base "$base" \
+        || fail "setting automerge in $VENDOR_NAME's registry failed the vendor check"
+    git checkout -q "$start"
+    git checkout -q -b owner/widen-allowed
+    set_registry_field "$VENDOR_NAME" allowed '(old or []) + ["widened/**"]'
+    commit "widen allowed"
+    if CICD_SOURCE_BRANCH=owner/widen-allowed GITHUB_HEAD_REF=owner/widen-allowed \
+        run_logged "$log" python3 .vendored/check --base "$base"; then
+        fail "widening allowed in $VENDOR_NAME's registry passed the vendor check"
+    fi
+    expect_in "$log" ".vendored/manifests/$VENDOR_NAME.registry changes vendor-owned field: allowed"
+    echo "real-install: $VENDOR_NAME's registry: automerge may change on an ordinary branch, allowed may not"
+}
+
 case_upgrade() {
     local released sha log="$SCRATCH_LOG"
     released="$(newest_release)"
@@ -891,11 +940,11 @@ run_case() {
     echo "real-install: $label run, case $name, passed"
 }
 
-# run_once <label> [token]: the seven cases, the two regenerate cases, then
+# run_once <label> [token]: the eight cases, the two regenerate cases, then
 # the four package cases.
 run_once() {
     local name
-    for name in install labelled override remove upgrade first unreadable \
+    for name in install labelled override remove registry upgrade first unreadable \
             regenerate regenerate-control \
             package package-labelled package-override package-bare; do
         run_case "$name" "$@"
